@@ -1,0 +1,102 @@
+/* The desktop wallet's page. It looks as the web wallet does (site/style.css there), and what both have is written in the
+   same way. The colours are those of cloth and three old dyes: indigo for the page, madder for what goes wrong, weld for
+   the test network. The one ornament is the band at the top, a strip dyed from pale to dark. Each colour has a light and
+   a dark side: the browser takes the one that color-scheme says, which follows the device. */
+
+/* Atkinson Hyperlegible, made to keep 0 and O, 1, l and I apart: people compare addresses and copy words here. */
+@font-face { font-family: "Hyperlegible"; font-weight: 400; font-display: swap; src: url("/text.woff2") format("woff2"); }
+@font-face { font-family: "Hyperlegible"; font-weight: 600; font-display: swap; src: url("/strong.woff2") format("woff2"); }
+@font-face { font-family: "Hyperlegible Mono"; font-weight: 400; font-display: swap; src: url("/code.woff2") format("woff2"); }
+
+:root {
+  color-scheme: light dark;
+  --cloth: light-dark(#f6f8f7, #101a30);
+  --sheet: light-dark(#ffffff, #17233e);
+  --ink: light-dark(#17264a, #e7eef6);
+  --soft: light-dark(#51607c, #a9b8cd);
+  --line: light-dark(#b9c6d6, #3c4e70);
+  --dye: light-dark(#17264a, #cfdeef);
+  --pale: light-dark(#d3deea, #25365a);
+  --press: light-dark(#2d4a80, #a9c2e2);
+  --madder: light-dark(#9c3227, #ff9d8c);
+  --weld: light-dark(#f3e3a4, #4a3f12);
+  --weld-ink: light-dark(#4c3c05, #f3e3a4);
+  --focus: light-dark(#b8860b, #e5c55a);
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+body {
+  margin: 0;
+  background: var(--cloth);
+  color: var(--ink);
+  font: 400 1.0625rem/1.5 "Hyperlegible", "Atkinson Hyperlegible", Verdana, sans-serif;
+  overflow-wrap: break-word;
+}
+
+.top, .testnet, .notice, main, footer { width: min(100% - 2.5rem, 40rem); margin-inline: auto; }
+
+.band { display: flex; gap: 2px; height: 1.375rem; }
+.band i { flex: 1; background: var(--pale); opacity: .45; }
+.band .dyed { background: color-mix(in oklab, var(--dye) calc(var(--shade) * 100%), var(--pale)); opacity: 1; }
+
+.top { display: flex; align-items: center; gap: .75rem; min-height: 3.5rem; }
+.brand { flex: 1; margin: 0; font-weight: 600; }
+main p, footer p { max-width: 36rem; }
+.testnet { padding: .5rem .75rem; background: var(--weld); color: var(--weld-ink); }
+.notice:empty { display: none; }
+
+main { padding-block: 1rem 3rem; }
+h1 { margin: 1rem 0 .75rem; font-size: 1.75rem; font-weight: 600; line-height: 1.2; text-wrap: balance; }
+h1:focus { outline: none; }
+p { margin: 0 0 .875rem; }
+.lead { font-size: 1.1875rem; }
+.hint { color: var(--soft); font-size: .9375rem; }
+.problem { color: var(--madder); font-weight: 600; }
+:is(.problem, .hint, [role="status"]):empty { display: none; }
+footer { padding-block: 1rem 2rem; border-top: 1px solid var(--line); color: var(--soft); font-size: .9375rem; }
+
+/* -------------------------------------------------------------------------------------- what can be pressed */
+
+button, summary { cursor: pointer; }
+button {
+  min-height: 2.75rem;
+  padding: .5rem 1rem;
+  border: 1px solid var(--soft);
+  border-radius: 3px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  line-height: 1.25;
+}
+button:hover { border-color: var(--ink); background: var(--sheet); }
+button.main { border-color: var(--dye); background: var(--dye); color: var(--cloth); font-weight: 600; }
+button.main:hover { border-color: var(--press); background: var(--press); }
+button.quiet { min-height: 0; padding: 0; border-color: transparent; text-decoration: underline; text-underline-offset: .2em; }
+button.quiet:hover { background: none; }
+button:disabled { cursor: default; opacity: .6; }
+.lock { min-height: 2.25rem; padding-block: .25rem; }
+:is(button, summary):focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+.buttons { display: flex; flex-wrap: wrap; gap: .75rem; margin-block: 1.25rem; }
+
+/* -------------------------------------------------------------------------------------- Ombre's programs */
+
+code, pre { font: 400 .9375em/1.55 "Hyperlegible Mono", ui-monospace, monospace; overflow-wrap: anywhere; }
+pre { margin: .5rem 0 0; white-space: pre-wrap; }
+.small { font-size: .8125em; } /* 80 characters fit in a line */
+
+.programs { margin: 1.5rem 0; padding: 0; list-style: none; }
+.programs li { padding-block: .875rem; border-top: 1px solid var(--line); }
+.programs .head { display: flex; justify-content: space-between; gap: 1rem; }
+.programs strong { font-weight: 600; }
+.programs .phase { color: var(--soft); }
+.programs .on { color: var(--ink); font-weight: 600; }
+.programs li > p { margin: .125rem 0 0; }
+
+@media (max-width: 30rem) {
+  body { font-size: 1rem; }
+}
+@media (forced-colors: active) {
+  .band .dyed { background: Highlight; }
+}
