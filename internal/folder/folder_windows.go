@@ -4,28 +4,26 @@ import (
 	"errors"
 	"os"
 	"syscall"
-	"unsafe"
-)
-
-var lockFile = syscall.NewLazyDLL("kernel32.dll").NewProc("LockFileEx")
-
-const (
-	exclusiveNow = 0x3 // LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY
-	isLocked     = syscall.Errno(33)
 )
 
 // A person's own folders on Windows are closed to other accounts already, and what is made in them is too.
 func mine(os.FileInfo) bool   { return true }
 func closed(os.FileInfo) bool { return true }
 
-func lock(f *os.File) error {
-	var at syscall.Overlapped
-	ok, _, err := lockFile.Call(f.Fd(), exclusiveNow, 0, 1, 0, uintptr(unsafe.Pointer(&at)))
-	if ok != 0 {
-		return nil
+// take opens a file so that nobody else can open it.
+func take(path string) (*os.File, error) {
+	const isOpen = syscall.Errno(32) // ERROR_SHARING_VIOLATION
+	name, err := syscall.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
 	}
-	if errors.Is(err, isLocked) {
-		return ErrInUse
+	const share, always = 0, syscall.OPEN_ALWAYS
+	f, err := syscall.CreateFile(name, syscall.GENERIC_READ|syscall.GENERIC_WRITE, share, nil, always, syscall.FILE_ATTRIBUTE_NORMAL, 0)
+	switch {
+	case errors.Is(err, isOpen):
+		return nil, ErrInUse
+	case err != nil:
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
-	return err
+	return os.NewFile(uintptr(f), path), nil
 }

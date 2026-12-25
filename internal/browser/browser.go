@@ -172,8 +172,10 @@ func (b Browser) Args(profile, page, address string, more bool) []string {
 			return []string{"--profile", profile, "--new-window", page}
 		}
 		args := []string{"--new-instance", "--profile", profile, page}
-		if runtime.GOOS == "windows" { // there another process starts the browser, and would end at once
-			args = append([]string{"--wait-for-browser"}, args...)
+		if runtime.GOOS == "windows" {
+			// There a launcher starts the browser, and would end at once. The option has to be the last one: where the
+			// launcher is not used, Firefox does not know it, and ignores what comes after it.
+			args = append(args, "--wait-for-browser")
 		}
 		return args
 	}
@@ -193,7 +195,9 @@ func (b Browser) Args(profile, page, address string, more bool) []string {
 		"--disable-breakpad", // it sends no crash reports
 		"--no-pings",
 		"--hide-crash-restore-bubble",
-		"--password-store=basic", // it does not ask for the desktop's keyring: nothing is kept
+		"--password-store=basic", // on Linux it does not ask for the desktop's keyring: nothing is kept
+		"--use-mock-keychain",    // nor for the Mac's
+		"--do-not-de-elevate",    // on Windows, if the wallet runs as administrator, it would go on outside of the wallet
 		"--disable-features=Translate,MediaRouter,OptimizationHints,WebRtcHideLocalIpsWithMdns",
 		"--window-size=1000,900",
 	}

@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "What build.py needs for the page of Ombre's desktop wallet. The fonts go into the wallet; TypeScript only translates the page's scripts.",
-  "license": "MIT",
+  "license": "BSD-3-Clause",
   "devDependencies": {
     "@fontsource/atkinson-hyperlegible-mono": "5.3.0",
     "@fontsource/atkinson-hyperlegible-next": "5.3.0",

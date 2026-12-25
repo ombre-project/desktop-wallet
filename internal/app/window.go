@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"git.code.sf.net/p/ombre/desktop-wallet/internal/browser"
@@ -74,6 +75,9 @@ func (a *app) toldOfBrowser(r guard.Report) {
 	case w.seen: // the page's connection ends in a moment
 	case why != "":
 		a.leave(sentence("the browser "+a.browser.Path+" did not show the wallet: "+why), 1)
+		if noDesktop() {
+			a.Say("There is no desktop session here in which a window could open: DISPLAY and WAYLAND_DISPLAY are not set.")
+		}
 	default:
 		a.after(windowBack, func() {
 			if !w.seen {
@@ -81,6 +85,10 @@ func (a *app) toldOfBrowser(r guard.Report) {
 			}
 		})
 	}
+}
+
+func noDesktop() bool {
+	return runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == ""
 }
 
 // Window takes note that the page has connected, or that its connection is gone (bridge.Host).

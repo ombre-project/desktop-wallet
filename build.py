@@ -53,12 +53,12 @@ def run(*command: str | Path, env: dict[str, str] | None = None) -> None:
 def find_go() -> str:
     """The command `go` of the right version. Another one would make another file out of the same source."""
     found = []
-    for command in (shutil.which("go"), Path.home() / GO / "bin" / "go"):
-        if command and Path(command).is_file():
+    for command in (shutil.which("go"), shutil.which("go", path=str(Path.home() / GO / "bin"))):
+        if command:
             env = dict(os.environ, GOTOOLCHAIN="local")
             version = subprocess.run([command, "env", "GOVERSION"], capture_output=True, text=True, env=env).stdout.strip()
             if version == GO:
-                return str(command)
+                return command
             found.append(f"{command} is {version}")
     sys.exit(f"build.py needs {GO}, on PATH or in {Path.home() / GO}. " + ("; ".join(found) or "It found no Go."))
 
@@ -132,7 +132,7 @@ def main() -> int:
         files += [wallet(go, build / name, *platform) for name, platform in PLATFORMS.items()]
     sums = [(hashlib.sha256(file.read_bytes()).hexdigest(), file) for file in files]
     lines = [f"{sum}  {file.relative_to(build).as_posix()}\n" for sum, file in sums]
-    (build / "SHA256SUMS").write_text("".join(lines))
+    (build / "SHA256SUMS").write_text("".join(lines), newline="\n")
     for sum, file in sums:
         print(f"{sum}  {file.stat().st_size:>9,} bytes  {file.relative_to(ROOT).as_posix()}")
     print(f"BUILT {len(files)} file{'s' * (len(files) > 1)} in {time.monotonic() - begun:.0f} s")

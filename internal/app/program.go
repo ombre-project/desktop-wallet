@@ -66,6 +66,9 @@ func (a *app) look(p *program) {
 	path, name := programs.Path(a.Programs, p.name), p.name
 	go func() {
 		version, err := programs.Version(context.Background(), path)
+		if err == nil {
+			err = programs.Takes(path, a.Folder)
+		}
 		a.post(func() {
 			p.phase, p.version = stopped, version
 			if err != nil {

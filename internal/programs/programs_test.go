@@ -1,10 +1,14 @@
 package programs
 
 import (
+	"bytes"
+	"debug/pe"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -44,6 +48,68 @@ func TestVersion(t *testing.T) {
 	if _, err := Version(t.Context(), filepath.Join(t.TempDir(), "ombred")); err == nil || err.Error() != "it is not there" {
 		t.Errorf("a program that is not there: %v", err)
 	}
+}
+
+func TestTakes(t *testing.T) {
+	folder := t.TempDir()
+	at := func(name string) string { return filepath.Join(folder, name) }
+	manifest, err := os.ReadFile("../../windows/utf-8.manifest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{
+		"bare.exe":            program(t, "an icon"),
+		"beside.exe":          program(t, "an icon"),
+		"beside.exe.manifest": manifest,
+		"inside.exe":          program(t, string(manifest)),
+		"other.exe":           program(t, "<assembly/>"), // with this one in it, the file beside it does not count
+		"other.exe.manifest":  manifest,
+		"legacy.exe":          program(t, strings.Replace(string(manifest), ">UTF-8<", ">Legacy<", 1)), // and encoding="UTF-8"
+		"hidden.exe":          program(t, strings.NewReplacer("<windowsSettings>", "<!--", "</windowsSettings>", "-->").Replace(string(manifest))),
+		"prefix.exe":          program(t, strings.ReplaceAll(string(manifest), "activeCodePage", "w:activeCodePage")),
+	} {
+		if err := os.WriteFile(at(name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		path   string
+		wanted bool
+	}{
+		{at("bare.exe"), false}, {at("beside.exe"), true}, {at("inside.exe"), true}, {at("other.exe"), false},
+		{at("legacy.exe"), false}, {at("hidden.exe"), false}, {at("prefix.exe"), true}, {at("none.exe"), false},
+	} {
+		if got := wantsUTF8(c.path); got != c.wanted {
+			t.Errorf("%s: %v", c.path, got)
+		}
+		if err := Takes(c.path, `C:\Users\Jose\Ombre Wallet`); err != nil {
+			t.Errorf("%s: %v", c.path, err)
+		}
+		err := Takes(c.path, `C:\Users\José\Ombre Wallet`)
+		if (err == nil) != (c.wanted || runtime.GOOS != "windows") {
+			t.Errorf("%s: %v", c.path, err)
+		}
+		if err != nil && !strings.Contains(err.Error(), filepath.Base(c.path)+".manifest it cannot work in a folder that has a letter like 'é' in its name") {
+			t.Error(err)
+		}
+	}
+}
+
+// program returns the least that counts as a program for Windows, with some text among its resources.
+func program(t *testing.T, resources string) []byte {
+	t.Helper()
+	const start = 0x40 // of the headers, after the remains of MS-DOS
+	var file bytes.Buffer
+	dos := [start]byte{0: 'M', 1: 'Z', 0x3c: start}
+	header := pe.FileHeader{Machine: pe.IMAGE_FILE_MACHINE_AMD64, NumberOfSections: 1}
+	section := pe.SectionHeader32{Name: [8]uint8{'.', 'r', 's', 'r', 'c'}, SizeOfRawData: uint32(len(resources))}
+	section.PointerToRawData = uint32(start + 4 + binary.Size(header) + binary.Size(section))
+	for _, part := range []any{dos, []byte("PE\x00\x00"), header, section, []byte(resources)} {
+		if err := binary.Write(&file, binary.LittleEndian, part); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return file.Bytes()
 }
 
 func TestNoSecretsInOptions(t *testing.T) {

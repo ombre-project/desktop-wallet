@@ -54,6 +54,7 @@ type Guard struct {
 	orders  *json.Encoder
 	closing bool
 	ended   chan struct{}
+	family  *family
 }
 
 // Start starts the second process, from the file of the first. It takes a share in lock, the lock on the wallet's folder,
@@ -66,8 +67,6 @@ func Start(lock *os.File, tell func(Report), lost func()) (*Guard, error) {
 	}
 	cmd := exec.Command(self, "guard")
 	cmd.Stderr = os.Stderr
-	apart(cmd)
-	share(cmd, lock)
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -76,10 +75,16 @@ func Start(lock *os.File, tell func(Report), lost func()) (*Guard, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := cmd.Start(); err != nil {
+	family, err := apart(cmd, lock)
+	if err != nil {
 		return nil, err
 	}
-	g := &Guard{pipe: in, orders: json.NewEncoder(in), ended: make(chan struct{})}
+	if err := cmd.Start(); err != nil {
+		family.end()
+		return nil, err
+	}
+	family.begin(cmd.Process) // it has no orders yet, so nothing that it starts can be missing
+	g := &Guard{pipe: in, orders: json.NewEncoder(in), ended: make(chan struct{}), family: family}
 	go func() {
 		reports := json.NewDecoder(out)
 		for {
@@ -116,14 +121,17 @@ func (g *Guard) send(o order) error {
 	return g.orders.Encode(o)
 }
 
-// Left is a program whose guard is gone (see Clear).
+// Left is a program whose guard is gone.
 type Left struct {
 	Pid      int
 	Port     int // as in Program
 	Patience time.Duration
 }
 
-// Close stops all programs that still run, and waits until they and the guard have ended.
+// Clear stops programs whose guard is gone, and waits until they have ended.
+func (g *Guard) Clear(left []Left) { g.family.clear(left) }
+
+// Close stops all programs that still run, and waits until they and the guard have ended. After it nothing is left.
 func (g *Guard) Close() {
 	g.mu.Lock()
 	if !g.closing {
@@ -132,4 +140,5 @@ func (g *Guard) Close() {
 	}
 	g.mu.Unlock()
 	<-g.ended
+	g.family.end()
 }

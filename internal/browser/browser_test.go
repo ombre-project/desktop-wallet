@@ -127,7 +127,11 @@ func TestArgs(t *testing.T) {
 	for _, k := range []kind{chromium, opera, firefox} {
 		args := Browser{kind: k}.Args("/profile", page, "127.0.0.1:40000", false)
 		if k == firefox {
-			if !slices.Contains(args, "--new-instance") || args[len(args)-1] != page {
+			end := []string{page}
+			if runtime.GOOS == "windows" {
+				end = append(end, "--wait-for-browser") // before the page, it could make Firefox ignore that
+			}
+			if !slices.Contains(args, "--new-instance") || !slices.Equal(args[len(args)-len(end):], end) {
 				t.Errorf("%v: %v", k, args)
 			}
 			continue
@@ -136,7 +140,8 @@ func TestArgs(t *testing.T) {
 		if k == chromium {
 			wanted = "--app=" + page
 		}
-		if last != wanted || !slices.Contains(args, "--user-data-dir=/profile") || !slices.Contains(args, "--proxy-server="+nowhere) ||
+		if last != wanted || !slices.Contains(args, "--do-not-de-elevate") || !slices.Contains(args, "--use-mock-keychain") ||
+			!slices.Contains(args, "--user-data-dir=/profile") || !slices.Contains(args, "--proxy-server="+nowhere) ||
 			!slices.Contains(args, "--proxy-bypass-list=<-loopback>;127.0.0.1:40000") {
 			t.Errorf("%v: %v", k, args)
 		}

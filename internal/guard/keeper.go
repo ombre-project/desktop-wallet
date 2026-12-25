@@ -68,11 +68,11 @@ type keeper struct {
 // child is a program that runs.
 type child struct {
 	Program
-	process *os.Process
-	bond    *bond
-	asking  sync.Once
-	killed  bool // under keeper.mu
-	ended   chan struct{}
+	pid    int
+	bond   *bond
+	asking sync.Once
+	killed bool // under keeper.mu
+	ended  chan struct{}
 }
 
 func (k *keeper) start(p Program) {
@@ -90,7 +90,7 @@ func (k *keeper) start(p Program) {
 		return
 	}
 	k.running[p.Name] = c
-	k.report(Report{Name: p.Name, Pid: c.process.Pid})
+	k.report(Report{Name: p.Name, Pid: c.pid})
 }
 
 // attend starts a program and stays with it until it has ended.
@@ -118,9 +118,9 @@ func (k *keeper) attend(c *child, started chan<- error) {
 		return
 	}
 	bond.hold(cmd.Process)
-	c.process, c.bond = cmd.Process, bond
+	c.pid, c.bond = cmd.Process.Pid, bond
 	started <- nil
-	sweep(cmd.Process.Pid, cmd.Wait)
+	bond.wait(cmd.Wait)
 	end := &Ending{Lines: last.all()}
 	if s := cmd.ProcessState; s == nil || !s.Success() {
 		end.Why = "it could not be watched"
@@ -146,15 +146,11 @@ func (k *keeper) stop(name string) {
 	}
 	c.asking.Do(func() {
 		go func() {
-			once := func() {
-				ask(c.process)
-				c.bond.release()
-			}
-			if !finish(c.Port, time.Duration(c.Patience)*time.Second, once, c.hasEnded) {
+			if !finish(c.Port, time.Duration(c.Patience)*time.Second, c.bond.ask, c.hasEnded) {
 				k.mu.Lock()
 				c.killed = true
 				k.mu.Unlock()
-				_ = c.process.Kill()
+				c.bond.kill()
 			}
 		}()
 	})
@@ -173,7 +169,7 @@ func (c *child) hasEnded() bool {
 //
 // A program with a port is asked only while it listens there. Before that it is still starting, and would break off
 // whatever it does. After that it is stopping already, because somebody else has asked it, as the system does with all
-// programs when somebody logs out. ombred crashes when it is asked again while it closes its database.
+// programs when somebody logs out. The ombred of 2.0.0-p1 crashes when it is asked again while it closes its database.
 func finish(port int, patience time.Duration, ask func(), ended func() bool) bool {
 	asked := false
 	for end := time.Now().Add(patience); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {

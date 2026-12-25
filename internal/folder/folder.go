@@ -53,21 +53,20 @@ func Write(path string, data []byte) error {
 // Lock keeps other wallets out of a folder until Unlock, or until the system does that because this process has ended.
 type Lock struct{ file *os.File }
 
+// LockFile is the file in a wallet's folder that is locked.
+func LockFile(path string) string { return filepath.Join(path, "lock") }
+
 // Take takes the folder for this process, or returns ErrInUse.
 func Take(path string) (*Lock, error) {
-	f, err := os.OpenFile(filepath.Join(path, "lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := take(LockFile(path))
 	if err != nil {
-		return nil, err
-	}
-	if err := lock(f); err != nil {
-		_ = f.Close()
 		return nil, err
 	}
 	return &Lock{f}, nil
 }
 
-// File is the file that is locked. Another process that has it open too, as a child of this one, shares the lock (on Linux
-// and macOS): the folder is free when all of them have closed it.
+// File is the file that is locked. Another process that has it open too, as a child of this one, shares the lock: the folder
+// is free when all of them have closed it.
 func (l *Lock) File() *os.File { return l.file }
 
 // Unlock lets other wallets use the folder again.

@@ -1,0 +1,151 @@
+# Builds the wallet on the four platforms that it is for, and tests it there: with Ombre's published programs, and with
+# the browsers that GitHub's machines have. Everything is done by build.py and by the scripts in tests/, which anybody can
+# run at home too (README.md). The last job looks whether all four have built the same files, byte for byte.
+#
+# The actions are GitHub's own, each at one commit. There are no secrets here, and nothing can be written to the repository.
+name: Build and test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }} ${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  wallet:
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            machine: ubuntu-26.04
+            desktop: xvfb-run -a -s "-screen 0 1280x960x24" dbus-run-session --
+            browsers: chrome chromium firefox
+          - platform: linux-arm64
+            machine: ubuntu-26.04-arm
+            desktop: xvfb-run -a -s "-screen 0 1280x960x24" dbus-run-session --
+            browsers: firefox
+          - platform: windows-x86_64
+            machine: windows-2025
+            browsers: chrome firefox
+          - platform: macos-arm64
+            machine: macos-26
+            browsers: chrome firefox
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5" # exactly the one that build.py wants
+          cache: false
+
+      - name: Prepare Linux
+        if: runner.os == 'Linux'
+        run: | # the checks make a network of their own, and show another account; imagemagick takes the pictures
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true # not every Ubuntu has it
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dbus-daemon imagemagick lsof uidmap xauth xvfb
+
+      - name: Build for all four platforms
+        run: python build.py --all
+
+      - name: Test the test runner
+        run: python tests/run-tests.py selftest
+
+      - name: Test the Go code
+        run: python tests/run-tests.py unit
+
+      - name: Keep Ombre's programs for the next run
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/ombre-release/ombre-*
+          key: ombre-${{ matrix.platform }}-${{ hashFiles('tests/ombre_release.py') }}
+
+      - name: Fetch Ombre's programs
+        run: python tests/ombre_release.py
+
+      - name: Check the wallet, with real windows
+        run: ${{ matrix.desktop }} python tests/run-tests.py checks --ombre-bin build/ombre-release/${{ matrix.platform }} --expect ${{ matrix.browsers }}
+
+      # What follows is for one platform: the page itself, and every packet that a browser tries to send.
+      - name: Fetch Ombre's scripts for a test chain
+        if: ${{ !cancelled() && matrix.platform == 'linux-x86_64' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: yoosofan/ombre
+          ref: c518b9f24d9b1359cccdd609ac82a341431bfcf1 # that of the published programs for Linux x86_64
+          sparse-checkout: |
+            utils/ombre
+            src/cryptonote_config.h
+          sparse-checkout-cone-mode: false
+          path: build/ombre-source
+          persist-credentials: false
+      - name: Build a test chain, and check the page
+        if: ${{ !cancelled() && matrix.platform == 'linux-x86_64' }}
+        run: |
+          mv build/logs/checks.txt build/logs/checks-1.2.txt || true # there will be another log with this name
+          OMBRE=(--ombre build/ombre-source --ombre-bin build/ombre-release/linux-x86_64)
+          python tests/run-tests.py chain "${OMBRE[@]}"
+          python tests/run-tests.py checks "${OMBRE[@]}" --only commit-1.1-check.py
+
+      - name: Show the results
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo "### ${{ matrix.platform }}"
+            echo '```'
+            cat build/SHA256SUMS build/logs/unit-summary.txt
+            sed -n -E 's/^\[[0-9:]+\] ((PASS|FAIL|SKIP|ALL|[0-9]+ OF) .*)/\1/p' build/logs/checks*.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Keep the wallet, the logs and the pictures
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.platform }}
+          path: |
+            build/SHA256SUMS
+            build/${{ matrix.platform }}
+            build/logs
+            build/pictures
+            build/check-*
+          overwrite: true # when a job is run again
+          retention-days: 30
+
+  same:
+    name: the same files everywhere
+    needs: wallet
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Compare what the four platforms have built
+        run: | # each list has four files; the line without a folder is for the platform itself
+          for platform in linux-x86_64 linux-arm64 windows-x86_64 macos-arm64; do
+            echo "== built on $platform"
+            grep / "$platform/SHA256SUMS" | tee -a all.txt
+          done
+          if [ "$(wc -l < all.txt)" -ne 16 ] || [ "$(sort -u all.txt | wc -l)" -ne 4 ]; then
+            echo "::error::They have not all built the same files. How many have built each one:"
+            sort all.txt | uniq -c
+            exit 1
+          fi
+          echo "All four have built the same files."

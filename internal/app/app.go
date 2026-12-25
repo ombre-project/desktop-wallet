@@ -217,10 +217,11 @@ func (a *app) canBeAsked() error {
 }
 
 // take takes the wallet's folder. If another wallet has it, that one is asked to open a window. If it does not, it is
-// about to end, or it was killed and its programs are still stopping: then this one waits.
+// about to end, or it was killed and its programs are still stopping: then this one waits. On macOS it may have to ask
+// them first.
 func (a *app) take() error {
-	told := false
-	for end := time.Now().Add(folderFree); ; time.Sleep(200 * time.Millisecond) {
+	told, asked := false, map[int]bool{}
+	for end, n := time.Now().Add(folderFree), 0; ; n++ {
 		var err error
 		if a.lock, err = folder.Take(a.Folder); !errors.Is(err, folder.ErrInUse) {
 			return err
@@ -236,6 +237,10 @@ func (a *app) take() error {
 		if !told {
 			a.Say("The wallet that ran before is still being closed. This one starts when that is done.")
 			told = true
+		}
+		time.Sleep(200 * time.Millisecond)
+		if n%10 == 0 {
+			guard.AskOrphans(folder.LockFile(a.Folder), asked, programs.Wallet, programs.Node)
 		}
 	}
 }
@@ -371,7 +376,7 @@ func (a *app) guardLost() {
 		left = append(left, guard.Left{Pid: pid, Patience: browserPatience * time.Second})
 	}
 	go func() {
-		guard.Clear(left)
+		a.guard.Clear(left)
 		a.post(func() { a.over = true })
 	}()
 }

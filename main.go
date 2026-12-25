@@ -16,7 +16,7 @@ import (
 	"git.code.sf.net/p/ombre/desktop-wallet/ui"
 )
 
-const version = "0.1.1"
+const version = "0.1.2"
 
 const usage = `Ombre wallet %s
 

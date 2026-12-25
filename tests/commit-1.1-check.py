@@ -38,7 +38,7 @@ import ombre_testnet as tn
 from desktop import App, check, say, section, skip, until
 
 WORK = Path("build/check-1.1")
-VERSION = "0.1.1"
+VERSION = re.search(r'const version = "(.+)"', Path("main.go").read_text())[1]
 SAVINGS = "savings"  # the name of a wallet file, and its password
 
 
@@ -163,7 +163,7 @@ class Checks:
         window.click("Back")
         window.wait_text("Ombre's programs")
         check(
-            "MIT License" in licences and "The Go Authors" in licences and app.phases(window)[0] == "Not running",
+            "3-Clause BSD License\n\nCopyright (c) 2026, The Ombre Project" in licences and "The Go Authors" in licences and app.phases(window)[0] == "Not running",
             "it shows the licences of what it is made of, and comes back",
             licences[:300],
         )
@@ -543,8 +543,8 @@ Promise.allSettled([fetch(u + "/events", c), fetch(u + "/call/quit", {{ ...c, me
 
             return do
 
-        # ombred must not be asked to stop a second time: it crashes if that happens while it closes its database, which it
-        # begins to do when its server has ended. The next two ways do something to the others just then.
+        # ombred must not be asked to stop a second time: that of 2.0.0-p1 crashes if it is while it closes its database, which
+        # it begins to do when its server has ended. The next two ways do something to the others just then.
         def then(ask, signum: int, pids: list[int]) -> None:
             node = app.ombres()["ombred"]
             port = int(node.command[node.command.index("--rpc-bind-port") + 1])

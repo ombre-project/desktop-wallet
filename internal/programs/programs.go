@@ -2,7 +2,9 @@
 package programs
 
 import (
+	"bytes"
 	"context"
+	"debug/pe"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -15,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"git.code.sf.net/p/ombre/desktop-wallet/internal/guard"
 	"git.code.sf.net/p/ombre/desktop-wallet/internal/rpc"
@@ -60,6 +63,40 @@ func Version(ctx context.Context, path string) (string, error) {
 		}
 	}
 	return "", errors.New("it is not one of Ombre's programs")
+}
+
+// Takes says what is against a program working in the wallet's folder, or nil. On Windows, Ombre's programs misread letters
+// outside ASCII, such as é, and ombred crashes then, unless a manifest has Windows give them all texts as UTF-8. That is a
+// part of the program, or a file beside it (windows/utf-8.manifest).
+func Takes(path, folder string) error {
+	other := strings.IndexFunc(folder, func(letter rune) bool { return letter > unicode.MaxASCII })
+	if runtime.GOOS != "windows" || other < 0 || wantsUTF8(path) {
+		return nil
+	}
+	return fmt.Errorf("without %s.manifest it cannot work in a folder that has a letter like %q in its name: %s", filepath.Base(path), []rune(folder[other:])[0], folder)
+}
+
+// A manifest asks for UTF-8 with the value of activeCodePage, which can also be another one, such as Legacy. The word UTF-8
+// alone says nothing: nearly every manifest has it in its first line, as the encoding of its own text.
+var (
+	asksForUTF8 = regexp.MustCompile(`<([\w.-]+:)?activeCodePage(\s[^<>]*)?>\s*UTF-8\s*</`)
+	comments    = regexp.MustCompile(`(?s)<!--.*?-->`)
+)
+
+// wantsUTF8 says whether a program for Windows has a manifest that asks for UTF-8. If there is one in the program, Windows
+// does not look at the file beside it.
+func wantsUTF8(path string) bool {
+	var manifest []byte
+	if program, err := pe.Open(path); err == nil {
+		defer program.Close()
+		if resources := program.Section(".rsrc"); resources != nil {
+			manifest, _ = resources.Data()
+		}
+	}
+	if !bytes.Contains(manifest, []byte("<assembly")) {
+		manifest, _ = os.ReadFile(path + ".manifest")
+	}
+	return asksForUTF8.Match(comments.ReplaceAll(manifest, nil))
 }
 
 // Setup is what the programs of one wallet have in common.

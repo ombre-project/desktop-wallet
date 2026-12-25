@@ -31,6 +31,9 @@ func TestMain(m *testing.M) {
 // deathSignal is the signal that this process gets when its parent ends, on systems that have such a thing.
 var deathSignal int32
 
+// parts are for one system only. A part calls the function when it has begun.
+var parts = map[string]func(begun func()){}
+
 func play(part string) {
 	asked := make(chan os.Signal, 10)
 	signal.Notify(asked, ending, os.Interrupt)
@@ -90,8 +93,13 @@ func play(part string) {
 			os.Exit(9)
 		}
 		fmt.Println(helper.Process.Pid)
+		if path := os.Getenv("HELPER"); path != "" { // for when nobody reads that
+			_ = os.WriteFile(path, []byte(strconv.Itoa(helper.Process.Pid)), 0o600)
+		}
 		begun()
 		<-asked
+	default:
+		parts[part](begun)
 	}
 	os.Exit(0)
 }

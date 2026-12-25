@@ -1,8 +1,11 @@
 package guard
 
 import (
+	"bufio"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -28,12 +31,12 @@ func gone(pid int, within time.Duration) bool {
 
 // parent is the process that started another one.
 func parent(t *testing.T, pid int) int {
-	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	if err != nil {
-		t.Fatal(err)
+	t.Helper()
+	about := about(pid)
+	if len(about) < 2 {
+		t.Fatalf("there is no process %d", pid)
 	}
-	_, rest, _ := strings.Cut(string(stat), ") ")
-	number, err := strconv.Atoi(strings.Fields(rest)[1])
+	number, err := strconv.Atoi(about[1])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,8 +87,9 @@ func TestProgramsStopWhenTheGuardIsKilled(t *testing.T) {
 	}
 }
 
-// ombred crashes when it is asked to stop a second time while it does. So the guard keeps quiet if somebody else, such as
-// the system when somebody logs out, has asked a program already; and so does the first process when the guard is gone.
+// The ombred of 2.0.0-p1 crashes when it is asked to stop a second time while it does. So the guard keeps quiet if somebody
+// else, such as the system when somebody logs out, has asked a program already; and so does the first process when the
+// guard is gone.
 func TestAsksNobodyTwice(t *testing.T) {
 	g, reports, _ := guardFor(t)
 	ended := func(how string) {
@@ -107,18 +111,24 @@ func TestAsksNobodyTwice(t *testing.T) {
 // The kernel does the same when the guard is killed: it asks a program with a port once, and not at all if the guard has.
 func TestKernelAsksOnce(t *testing.T) {
 	told := filepath.Join(t.TempDir(), "told")
-	for round := range 8 {
+	for round := range 9 {
 		g, reports, lost := guardFor(t)
 		pid, port := serve(t, g, reports, "TOLD="+told)
-		if round%2 == 1 {
+		guard := parent(t, pid)
+		switch round % 3 {
+		case 1: // the guard has asked it
 			_ = g.Stop("a")
 			waitFor(t, port, false)
+		case 2: // the guard is about to ask it, or does so right now, or has just done it
+			_ = g.Stop("a")
+			time.Sleep(time.Duration(round) * 100 * time.Microsecond)
 		}
-		_ = syscall.Kill(parent(t, pid), syscall.SIGKILL)
+		_ = syscall.Kill(guard, syscall.SIGKILL)
 		<-lost
-		Clear([]Left{{Pid: pid, Port: port, Patience: 10 * time.Second}})
-		if said, _ := os.ReadFile(told); runs(pid) || !slices.Equal(strings.Fields(string(said)), strings.Fields(strings.Join(onlyOnce, " "))) {
-			t.Errorf("round %d: still there: %v; it said %q", round, runs(pid), said)
+		g.Clear([]Left{{Pid: pid, Port: port, Patience: 10 * time.Second}})
+		still := runs(pid)
+		if said, _ := os.ReadFile(told); still || !slices.Equal(strings.Fields(string(said)), strings.Fields(strings.Join(onlyOnce, " "))) {
+			t.Errorf("round %d: still there: %v; it said %q", round, still, said)
 		}
 	}
 	// A signal for the death of its parent would come for each thread of the guard, but often too fast to be counted.
@@ -133,6 +143,32 @@ func TestKernelAsksOnce(t *testing.T) {
 }
 
 var onlyOnce = []string{"listens", "stops", "asked 1 times"}
+
+// If the kernel does not take part, the guard asks by itself.
+func TestAsksWithoutABond(t *testing.T) {
+	cmd := exec.Command(self(t), "play", "server", "0", strconv.Itoa(freePort(t)))
+	b, err := bind(cmd, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	said, err := cmd.StdoutPipe()
+	if err := errors.Join(err, cmd.Start(), b.theirs.Close()); err != nil {
+		t.Fatal(err)
+	}
+	b.hold(cmd.Process)
+	lines := bufio.NewScanner(said)
+	for _, want := range onlyOnce {
+		if !lines.Scan() || lines.Text() != want {
+			t.Errorf("it says %q, and not %q", lines.Text(), want)
+		}
+		if want == "listens" {
+			b.ask()
+		}
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Error(err)
+	}
+}
 
 // serve has the guard run a program that listens, and returns when it does.
 func serve(t *testing.T, g *Guard, reports <-chan Report, env ...string) (pid, port int) {
@@ -153,10 +189,24 @@ func waitFor(t *testing.T, port int, open bool) {
 	}
 }
 
+func TestClearSweepsWhatABrowserLeaves(t *testing.T) {
+	g, reports, lost := guardFor(t)
+	list := filepath.Join(t.TempDir(), "helper")
+	browser := run(t, g, reports, "parent", Program{Name: "browser", Env: []string{"HELPER=" + list}, Patience: 10})
+	_ = syscall.Kill(parent(t, browser), syscall.SIGKILL)
+	<-lost
+	g.Clear([]Left{{Pid: browser, Patience: 5 * time.Second}})
+	still := runs(browser)
+	said, _ := os.ReadFile(list)
+	if helper, _ := strconv.Atoi(string(said)); still || helper == 0 || !gone(helper, 5*time.Second) {
+		t.Errorf("the browser still runs: %v; or its helper %q does", still, said)
+	}
+}
+
 func TestClear(t *testing.T) {
 	g, reports, _ := guardFor(t)
 	a, b := run(t, g, reports, "slow", Program{Name: "a", Patience: 10}), run(t, g, reports, "stubborn", Program{Name: "b", Patience: 10})
-	Clear([]Left{{Pid: a, Patience: 5 * time.Second}, {Pid: b, Patience: 500 * time.Millisecond}})
+	g.Clear([]Left{{Pid: a, Patience: 5 * time.Second}, {Pid: b, Patience: 500 * time.Millisecond}})
 	for range 2 {
 		if r := next(t, reports); r.Ending == nil || (r.Ending.Why == "") != (r.Name == "a") {
 			t.Errorf("%+v %+v", r, r.Ending)

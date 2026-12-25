@@ -3,24 +3,25 @@
 # requires-python = ">=3.15"
 # dependencies = []
 # ///
-# Test runner of Ombre's desktop wallet, version 1. Standard library only; for Linux.
+# Test runner of Ombre's desktop wallet, version 2. Standard library only; for Linux, macOS and Windows.
 # Its runner, start lines, logs and hang detection are those of the web wallet's tests/ombre/run-tests.py.
 #
 # Runs the desktop wallet's tests from its source folder. Before every test it prints one start line,
 #     === HH:MM:SS <relative path> ===        (at most 100 characters)
 # and after it one result line with the time it took and its peak memory: the resident memory of all of its
-# processes together, sampled every second. Every line a test prints goes, with the time it arrived, straight into
-# build/logs/<mode>.txt. A test that prints nothing for --stall minutes, or runs longer than --limit minutes, is
-# stopped together with every process it started.
+# processes together, sampled every second (on Windows, the most that they had asked for together). Every line a
+# test prints goes, with the time it arrived, straight into build/logs/<mode>.txt. A test that prints nothing for
+# --stall minutes, or runs longer than --limit minutes, is stopped together with every process it started.
 #
 # Modes:
 #   selftest  proves on this machine that start lines, logging and hang detection work (about 10 s)
 #   unit      the tests beside the Go code: `go vet` for the four platforms, and `go test` for every package
 #   chain     builds the test chain, unless build/testnet-chain/chain.json says it is there: block 1, the testnet
 #             claims block, mined through ombred's calc_pow RPC, and 20 more (about a minute on 2 cores)
-#   checks    the checks in tests/, against build/ombre-wallet-gui and the test chain, with Ombre's programs: --ombre
-#             names an Ombre source folder whose programs are built in build/release/bin. They need Chrome or Chromium,
-#             and use Firefox too if it is there; no window is shown
+#   checks    the checks in tests/, against build/ombre-wallet-gui, with Ombre's programs. commit-1.2-check.py runs on
+#             all systems, and needs only the programs: --ombre-bin names their folder. The older ones are for Linux.
+#             They need the test chain too, and --ombre, which names an Ombre source folder whose programs are built in
+#             build/release/bin; and Chrome or Chromium. No window is shown where there is no desktop session
 #
 # Results: build/logs/<mode>-summary.txt (one line per test, with its time and peak memory) and
 # build/logs/<mode>-failures.txt (the output of every test that did not pass).
@@ -31,23 +32,28 @@
 #   python3.15 tests/run-tests.py unit
 #   python3.15 tests/run-tests.py --ombre <Ombre source folder> chain
 #   python3.15 tests/run-tests.py --ombre <Ombre source folder> checks
+# or, on any system, with Ombre's published programs:
+#   python3.15 tests/ombre_release.py
+#   python3.15 tests/run-tests.py --ombre-bin build/ombre-release/<platform> checks
 import sys
 
 if sys.version_info < (3, 15):
     sys.exit(f"run-tests.py needs Python 3.15 or newer; this is Python {sys.version.split()[0]}.")
 
-import argparse, fnmatch, os, queue, re, shutil, signal, subprocess, threading, time
+import argparse, fnmatch, os, queue, re, shutil, subprocess, threading, time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import build  # build.py
+import anywhere
+import build  # build.py; anywhere.py has found it
+import computer
 
 LOGS = Path("build/logs")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")             # colour codes in the programs' log lines
 WIDTH = 100                                         # longest start line
 CHECKS_FOLDER = "tests"                             # the checks, beside this runner
-CHECKS = ("commit-1.1-check.py",)                   # newest first
+CHECKS = ("commit-1.2-check.py", "commit-1.1-check.py")  # newest first
+NEED_CHAIN = ("commit-1.1-check.py",)               # and Linux, and Ombre's source folder
 CHAIN_BUILDER = f"{CHECKS_FOLDER}/ombre_testnet.py"
 PASSED = ("PASS",)
 
@@ -74,41 +80,11 @@ def start_line(label: str) -> str:
     return f"=== {stamp} {label} ==="
 
 
-def signal_group(pgid: int, sig: int) -> bool:
-    try:
-        os.killpg(pgid, sig)
-        return True
-    except (ProcessLookupError, PermissionError):
-        return False
-
-
-PAGE = os.sysconf("SC_PAGE_SIZE")
-
-
-def group_rss_mb(pgid: int) -> float:
-    """Resident memory of every process in process group pgid, and of all that these have started, in MB, from /proc.
-    The wallet runs Ombre's programs and the browser in groups of their own."""
-    parents, groups, pages = {}, {}, {}
-    for entry in os.scandir("/proc"):
-        if entry.name.isdigit():
-            try:
-                fields = Path(entry.path, "stat").read_text().rsplit(")", 1)[1].split()
-                pid = int(entry.name)               # fields 4, 5 and 24 of /proc/<pid>/stat
-                parents[pid], groups[pid], pages[pid] = int(fields[1]), int(fields[2]), int(fields[21])
-            except (OSError, IndexError, ValueError):
-                pass
-    total = 0
-    for pid in pages:
-        above = pid
-        while above in groups and groups[above] != pgid:
-            above = parents[above]
-        if above in groups:
-            total += pages[pid] * PAGE
-    return total / 2**20
-
-
 def scratch_home(mode: str) -> dict:
-    """An environment whose HOME is a fresh, empty folder in build/, so the tests write nothing to ~."""
+    """An environment whose HOME is a fresh, empty folder in build/, so the tests write nothing to ~. Browsers on macOS
+    and Windows need the real one: there the tests leave an empty folder ombre-wallet-gui among the caches."""
+    if sys.platform != "linux":
+        return dict(os.environ)
     home = Path("build/test-home") / mode
     shutil.rmtree(home, ignore_errors=True)
     home.mkdir(parents=True)
@@ -130,8 +106,8 @@ class Runner:
         self.notes: list[str] = []
         self.begun = time.monotonic()
         self.test_started = self.last_output = self.begun
-        self.pgid = 0                                   # process group of the running child
-        self.peak = self.max_peak = 0.0                 # peak memory of the last child and of all, in MB
+        self.group: computer.Group | None = None        # the running child, and what it has started
+        self.max_peak = 0.0                             # peak memory of all children, in MB
 
     # --- output -------------------------------------------------------------------------------
     def say(self, text: str, *, stamp: bool = True, show: bool = True) -> None:
@@ -153,15 +129,13 @@ class Runner:
 
     # --- one child process --------------------------------------------------------------------
     def child(self, cmd: list[str], on_line, env: dict | None = None) -> tuple[int, str, float]:
-        """Runs cmd in its own session. Every output line is logged, then given to on_line.
+        """Runs cmd as a group of its own. Every output line is logged, then given to on_line.
         Returns (exit code, why it was killed: "" or STALLED or LIMIT, peak memory in MB)."""
-        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                env=env, start_new_session=True)
-        self.pgid = proc.pid
+        group = self.group = computer.Group(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
         lines: queue.SimpleQueue = queue.SimpleQueue()
 
         def read() -> None:
-            for raw in iter(proc.stdout.readline, b""):
+            for raw in iter(group.process.stdout.readline, b""):
                 lines.put(raw)
             lines.put(None)
 
@@ -171,7 +145,7 @@ class Runner:
         while True:
             if time.monotonic() - sampled >= 1:
                 sampled = time.monotonic()
-                group_peak = max(group_peak, group_rss_mb(proc.pid))
+                group_peak = max(group_peak, group.memory())
             try:
                 raw = lines.get(timeout=1)
             except queue.Empty:
@@ -185,15 +159,15 @@ class Runner:
                         killed_at = now
                         self.say(f"    no output for {now - self.last_output:.0f} s" if why == "STALLED"
                                  else f"    running for {now - self.test_started:.0f} s", show=False)
-                        signal_group(proc.pid, signal.SIGTERM)
+                        group.ask()
                 elif now - killed_at > self.grace:
-                    signal_group(proc.pid, signal.SIGKILL)
+                    group.kill()
                     if now - killed_at > self.grace + 10:
                         break                       # a process outside the group still holds the pipe
-                if self.reap(proc):                 # exited, yet something it started keeps the pipe open
+                if group.collect():                 # exited, yet something it started keeps the pipe open
                     exited_at = exited_at or now
                     if now - exited_at > 5:
-                        signal_group(proc.pid, signal.SIGKILL)
+                        group.kill()
                         if now - exited_at > 10:
                             break
                 continue
@@ -204,37 +178,24 @@ class Runner:
             self.say(text, show=self.echo)
             on_line(text)
         deadline = time.monotonic() + self.grace
-        while not self.reap(proc):
+        while not group.collect():
             if time.monotonic() > deadline:
-                signal_group(proc.pid, signal.SIGKILL)
+                group.kill()
             time.sleep(0.1)
-        peak = max(self.peak, group_peak)
+        peak = max(group.largest, group_peak)       # the first is for a test that ends within a second
         self.max_peak = max(self.max_peak, peak)
-        if signal_group(proc.pid, 0):              # the child is gone, but something it started is not
+        if group.runs():                            # the child is gone, but something it started is not
             self.notes.append(f"{' '.join(map(str, cmd))[:80]}: left processes running; they were stopped")
             self.say("    left processes running; stopping them", show=True)
-            signal_group(proc.pid, signal.SIGTERM)
-            time.sleep(2)
-            signal_group(proc.pid, signal.SIGKILL)
-        self.pgid = 0
-        return proc.returncode, why, peak
-
-    def reap(self, proc: subprocess.Popen) -> bool:
-        """Collects the exit code and peak memory of proc once it has ended; True when it has."""
-        if proc.returncode is not None:
-            return True
-        pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
-        if not pid:
-            return False
-        proc.returncode = os.waitstatus_to_exitcode(status)
-        self.peak = usage.ru_maxrss / 1024             # kB -> MB: its largest process, for a test that ends in 1 s
-        return True
+            self.stop_child()
+        self.group = None
+        return group.process.returncode, why, peak
 
     def stop_child(self) -> None:
-        if self.pgid:
-            signal_group(self.pgid, signal.SIGTERM)
+        if self.group:
+            self.group.ask()
             time.sleep(2)
-            signal_group(self.pgid, signal.SIGKILL)
+            self.group.kill()
 
     # --- results -------------------------------------------------------------------------------
     def report(self) -> int:
@@ -269,7 +230,7 @@ class Runner:
             for line in said[:10]:
                 self.say(f"    {line.strip()[:500]}")
         self.say(total)
-        self.say(f"Logs: {LOGS}/{self.mode}.txt, {LOGS}/{self.mode}-summary.txt, {LOGS}/{self.mode}-failures.txt")
+        self.say("Logs: " + ", ".join(f"{LOGS.as_posix()}/{self.mode}{part}.txt" for part in ("", "-summary", "-failures")))
         self.log.close()
         return 0 if not bad else 1
 
@@ -317,7 +278,7 @@ def run_unit(args) -> int:
     if not Path("ui/dist/app.js").is_file():
         sys.exit("ui/dist is not built: run build.py first.")
     tests = [Test(f"go vet for {name}", "go.mod") for name in build.PLATFORMS]
-    tests += [Test(str(folder), str(folder)) for folder in sorted({file.parent for file in Path("internal").rglob("*_test.go")})]
+    tests += [Test(folder, folder) for folder in sorted({file.parent.as_posix() for file in Path("internal").rglob("*_test.go")})]
 
     def command(t: Test) -> list[str]:
         return [go, "vet", "./..."] if t.path == "go.mod" else [go, "test", "-count=1", "-v", f"./{t.path}"]
@@ -328,25 +289,33 @@ def run_unit(args) -> int:
 
 
 def run_checks(args) -> int:
-    if not (Path(args.chain) / "chain.json").is_file():
+    if not anywhere.PROGRAM.is_file():
+        sys.exit(f"{anywhere.PROGRAM.as_posix()} is not built: run build.py first.")
+    names = [c for c in CHECKS if globs_match(c, args.only or "", args.skip or "")]
+    left_out = [c for c in names if c in NEED_CHAIN and not args.ombre]
+    names = [c for c in names if c not in left_out]
+    if not names:
+        sys.exit("None of these checks can run" + (": they need --ombre, and the test chain." if left_out else "."))
+    if any(c in NEED_CHAIN for c in names) and not (Path(args.chain) / "chain.json").is_file():
         sys.exit(f"The test chain is not built in {args.chain}: run this runner's chain mode first.")
-    if not Path("build/ombre-wallet-gui").is_file():
-        sys.exit("build/ombre-wallet-gui is not built: run build.py first.")
-    scripts = [f"{CHECKS_FOLDER}/{c}" for c in CHECKS if globs_match(c, args.only or "", args.skip or "")]
-    tests = [Test(s, s) for s in scripts]
+    tests = [Test(s, s) for s in (f"{CHECKS_FOLDER}/{c}" for c in names)]
     r = Runner("checks", args.stall, args.limit, True)
-    r.say(f"{len(tests)} check script{'s' * (len(tests) != 1)} against build/ombre-wallet-gui and the chain in {args.chain}; "
+    r.say(f"{len(tests)} check script{'s' * (len(tests) != 1)} against {anywhere.PROGRAM.as_posix()}, with the programs in {args.ombre_bin}; "
           f"stall {args.stall:g} min, limit {args.limit:g} min each", stamp=False)
+    r.notes += [f"{c} was left out: it is for Linux, and needs --ombre and the test chain" for c in left_out]
+    anywhere.make_stand_in()                # here, because the checks have an empty home folder without Go's files
     env = dict(scratch_home("checks"), PYTHONUNBUFFERED="1", PYTHONDONTWRITEBYTECODE="1")
-    home = Path(env["HOME"])
 
     def leftovers() -> None:                # a check should write only into its own temporary folder
-        if left := sorted(p.name for p in home.iterdir()):
+        home = Path("build/test-home/checks")
+        if left := sorted(p.name for p in home.iterdir()) if home.is_dir() else []:
             r.notes.append(f"the checks wrote into their home folder {home}: {', '.join(left)}")
 
     browser = ["--browser", args.browser] if args.browser else []
     others = ["--others", *args.others] if args.others is not None else []
-    return run_each(r, tests, lambda t: [sys.executable, t.name, *ombre_args(args), *browser, *others],
+    older = [*ombre_args(args), *browser, *others]
+    newer = ["--ombre-bin", str(args.ombre_bin), "--expect", *args.expect]
+    return run_each(r, tests, lambda t: [sys.executable, t.name, *(older if Path(t.name).name in NEED_CHAIN else newer)],
                     lambda rc, t: "PASS" if rc == 0 else "FAIL", lambda t: env, finish=leftovers)
 
 
@@ -371,13 +340,13 @@ def run_selftest(args) -> int:
     code = {name: src for name, src, _ in cases}
     run_each(r, tests, lambda t: [py, "-c", code[t.name]], lambda rc, t: "PASS" if rc == 0 else "FAIL")
     problems = [f"{t.name}: {t.status}, expected {want}" for t, (_, _, want) in zip(tests, cases) if t.status != want]
-    log = (LOGS / "selftest.txt").read_text()
+    log = (LOGS / "selftest.txt").read_text(encoding="utf-8")
     for text in ("before the hang", "stubborn", "half a line"):
         if text not in log:
             problems.append(f"the line {text!r} is missing from {LOGS}/selftest.txt")
     if not any("left processes running" in n for n in r.notes):
         problems.append("the process left behind by leaves-a-process.py was not noticed")
-    if subprocess.run(["pgrep", "-f", r"time\.sleep\(120\)"], capture_output=True).returncode == 0:
+    if any("time.sleep(120)" in p.command for p in computer.processes().values()):
         problems.append("a selftest process is still running")
     lengths = [len(line) for line in log.splitlines() if line.startswith("=== ")]
     if not lengths or max(lengths) > WIDTH:
@@ -393,11 +362,12 @@ def run_selftest(args) -> int:
 def main() -> int:
     p = argparse.ArgumentParser(description="Runs the desktop wallet's tests with a start line per test and hang detection.")
     p.add_argument("mode", choices=["selftest", "unit", "chain", "checks"])
-    p.add_argument("--ombre", help="Ombre's source folder, with its programs built in build/release/bin (chain and checks)")
-    p.add_argument("--ombre-bin", help="Ombre's programs (default <Ombre source>/build/release/bin)")
+    p.add_argument("--ombre", help="Ombre's source folder, with its programs built in build/release/bin (chain and older checks)")
+    p.add_argument("--ombre-bin", help="the folder with Ombre's programs (default <Ombre source>/build/release/bin)")
     p.add_argument("--chain", default="build/testnet-chain", help="the test chain (default build/testnet-chain)")
     p.add_argument("--browser", help="Chrome or Chromium for the checks (default: the first one on PATH)")
     p.add_argument("--others", nargs="*", help="other browsers for the checks (default: all others on PATH)")
+    p.add_argument("--expect", nargs="*", default=[], help="browsers that must be there: chrome, chromium, firefox, opera")
     p.add_argument("--only", help="run only checks matching these globs, separated by ':'")
     p.add_argument("--skip", help="leave out checks matching these globs, separated by ':'")
     p.add_argument("--stall", type=float, default=5, help="minutes without output before a test is stopped (5)")
@@ -406,13 +376,15 @@ def main() -> int:
     if not Path("internal/bridge/bridge.go").is_file() or not Path(CHAIN_BUILDER).is_file():
         sys.exit("Run this from the desktop wallet's source folder.")
     if args.mode in ("chain", "checks"):
-        if not args.ombre:
+        if not args.ombre and (args.mode == "chain" or not args.ombre_bin):
             sys.exit("--ombre is needed: Ombre's source folder, with its programs built in build/release/bin.")
-        args.ombre = Path(args.ombre).expanduser().resolve()
+        args.ombre = Path(args.ombre).expanduser().resolve() if args.ombre else None
         args.ombre_bin = (Path(args.ombre_bin).expanduser() if args.ombre_bin
                           else args.ombre / "build" / "release" / "bin").resolve()
-        if not (args.ombre_bin / "ombred").is_file() or not (args.ombre / "utils/ombre/block1.py").is_file():
-            sys.exit(f"{args.ombre} is not an Ombre source folder with its programs built in {args.ombre_bin}.")
+        if not (args.ombre_bin / f"ombred{computer.EXE}").is_file():
+            sys.exit(f"Ombre's programs are not in {args.ombre_bin}.")
+        if args.ombre and not (args.ombre / "utils/ombre/block1.py").is_file():
+            sys.exit(f"{args.ombre} is not an Ombre source folder.")
     return {"selftest": run_selftest, "unit": run_unit, "chain": run_chain, "checks": run_checks}[args.mode](args)
 
 
