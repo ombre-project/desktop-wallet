@@ -308,17 +308,21 @@ class App:
         return Rpc(int(p.command[p.command.index("--rpc-bind-port") + 1]), login)
 
     def run_programs(self, window: win.Window) -> tuple[Rpc, Rpc]:
-        """Starts Ombre's programs with the page's button, and waits until they run."""
-        window.click("Start")
+        """Has the node on this computer started with the page's button, unless it is on, and waits until both programs run.
+        The wallet program starts by itself."""
+        window.wait(f"!!{window._find('Stop it', '')} || !!{window._find('Start it', '')}", "button that switches the node on or off")
+        if window.can_press("Start it"):
+            window.click("Start it")
         self.wait_phases(window, "Running", "Running")
         return self.rpc("ombred"), self.rpc("ombre-wallet-rpc")
 
     def phases(self, window: win.Window) -> list[str]:
-        return window.run("[...document.querySelectorAll('.programs .phase')].map(e => e.innerText)")
+        """What the page says of Ombre's three programs. That part of it may be folded away."""
+        return window.run("[...document.querySelectorAll('.programs .phase')].map(e => e.textContent)")
 
     def wait_phases(self, window: win.Window, node: str, wallet: str, seconds: float = 60) -> None:
         window.wait(
-            f"[...document.querySelectorAll('.programs .phase')].slice(0, 2).map(e => e.innerText).join() === {json.dumps(f'{node},{wallet}')}",
+            f"[...document.querySelectorAll('.programs .phase')].slice(0, 2).map(e => e.textContent).join() === {json.dumps(f'{node},{wallet}')}",
             f"{node}, {wallet}",
             seconds,
         )

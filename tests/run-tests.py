@@ -3,7 +3,7 @@
 # requires-python = ">=3.15"
 # dependencies = []
 # ///
-# Test runner of Ombre's desktop wallet, version 2. Standard library only; for Linux, macOS and Windows.
+# Test runner of Ombre's desktop wallet, version 3. Standard library only; for Linux, macOS and Windows.
 # Its runner, start lines, logs and hang detection are those of the web wallet's tests/ombre/run-tests.py.
 #
 # Runs the desktop wallet's tests from its source folder. Before every test it prints one start line,
@@ -18,10 +18,11 @@
 #   unit      the tests beside the Go code: `go vet` for the four platforms, and `go test` for every package
 #   chain     builds the test chain, unless build/testnet-chain/chain.json says it is there: block 1, the testnet
 #             claims block, mined through ombred's calc_pow RPC, and 20 more (about a minute on 2 cores)
-#   checks    the checks in tests/, against build/ombre-wallet-gui, with Ombre's programs. commit-1.2-check.py runs on
-#             all systems, and needs only the programs: --ombre-bin names their folder. The older ones are for Linux.
-#             They need the test chain too, and --ombre, which names an Ombre source folder whose programs are built in
-#             build/release/bin; and Chrome or Chromium. No window is shown where there is no desktop session
+#   checks    the checks in tests/, against build/ombre-wallet-gui, with Ombre's programs. Those of commits 1.3 and 1.2
+#             run on all systems, and need only the programs: --ombre-bin names their folder. That of commit 1.1 is for
+#             Linux. It needs the test chain too, and --ombre, which names an Ombre source folder whose programs are
+#             built in build/release/bin; and Chrome or Chromium. With the chain, that of 1.3 looks at more. No window is
+#             shown where there is no desktop session
 #
 # Results: build/logs/<mode>-summary.txt (one line per test, with its time and peak memory) and
 # build/logs/<mode>-failures.txt (the output of every test that did not pass).
@@ -52,7 +53,7 @@ LOGS = Path("build/logs")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")             # colour codes in the programs' log lines
 WIDTH = 100                                         # longest start line
 CHECKS_FOLDER = "tests"                             # the checks, beside this runner
-CHECKS = ("commit-1.2-check.py", "commit-1.1-check.py")  # newest first
+CHECKS = ("commit-1.3-check.py", "commit-1.2-check.py", "commit-1.1-check.py")  # newest first
 NEED_CHAIN = ("commit-1.1-check.py",)               # and Linux, and Ombre's source folder
 CHAIN_BUILDER = f"{CHECKS_FOLDER}/ombre_testnet.py"
 PASSED = ("PASS",)
@@ -296,7 +297,7 @@ def run_checks(args) -> int:
     names = [c for c in names if c not in left_out]
     if not names:
         sys.exit("None of these checks can run" + (": they need --ombre, and the test chain." if left_out else "."))
-    if any(c in NEED_CHAIN for c in names) and not (Path(args.chain) / "chain.json").is_file():
+    if args.ombre and not (Path(args.chain) / "chain.json").is_file():
         sys.exit(f"The test chain is not built in {args.chain}: run this runner's chain mode first.")
     tests = [Test(s, s) for s in (f"{CHECKS_FOLDER}/{c}" for c in names)]
     r = Runner("checks", args.stall, args.limit, True)
@@ -311,11 +312,16 @@ def run_checks(args) -> int:
         if left := sorted(p.name for p in home.iterdir()) if home.is_dir() else []:
             r.notes.append(f"the checks wrote into their home folder {home}: {', '.join(left)}")
 
+    programs = ["--ombre-bin", str(args.ombre_bin)]
     browser = ["--browser", args.browser] if args.browser else []
     others = ["--others", *args.others] if args.others is not None else []
-    older = [*ombre_args(args), *browser, *others]
-    newer = ["--ombre-bin", str(args.ombre_bin), "--expect", *args.expect]
-    return run_each(r, tests, lambda t: [sys.executable, t.name, *(older if Path(t.name).name in NEED_CHAIN else newer)],
+    named = [*([args.browser] if args.browser else []), *(args.others or [])]
+    options = {
+        "commit-1.3-check.py": [*programs, *(["--chain", args.chain] if args.ombre else []), *(["--browsers", *named] if named else [])],
+        "commit-1.2-check.py": [*programs, "--expect", *args.expect],
+        "commit-1.1-check.py": [*ombre_args(args), *browser, *others],
+    }
+    return run_each(r, tests, lambda t: [sys.executable, t.name, *options[Path(t.name).name]],
                     lambda rc, t: "PASS" if rc == 0 else "FAIL", lambda t: env, finish=leftovers)
 
 
@@ -362,7 +368,7 @@ def run_selftest(args) -> int:
 def main() -> int:
     p = argparse.ArgumentParser(description="Runs the desktop wallet's tests with a start line per test and hang detection.")
     p.add_argument("mode", choices=["selftest", "unit", "chain", "checks"])
-    p.add_argument("--ombre", help="Ombre's source folder, with its programs built in build/release/bin (chain and older checks)")
+    p.add_argument("--ombre", help="Ombre's source folder, with its programs built in build/release/bin (for the test chain, and what needs it)")
     p.add_argument("--ombre-bin", help="the folder with Ombre's programs (default <Ombre source>/build/release/bin)")
     p.add_argument("--chain", default="build/testnet-chain", help="the test chain (default build/testnet-chain)")
     p.add_argument("--browser", help="Chrome or Chromium for the checks (default: the first one on PATH)")

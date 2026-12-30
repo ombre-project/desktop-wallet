@@ -38,6 +38,7 @@ body {
 .top, .testnet, .notice, main, footer { width: min(100% - 2.5rem, 40rem); margin-inline: auto; }
 
 .band { display: flex; gap: 2px; height: 1.375rem; }
+main .band { height: .75rem; margin-block: 1.25rem .5rem; }
 .band i { flex: 1; background: var(--pale); opacity: .45; }
 .band .dyed { background: color-mix(in oklab, var(--dye) calc(var(--shade) * 100%), var(--pale)); opacity: 1; }
 
@@ -49,7 +50,8 @@ main p, footer p { max-width: 36rem; }
 
 main { padding-block: 1rem 3rem; }
 h1 { margin: 1rem 0 .75rem; font-size: 1.75rem; font-weight: 600; line-height: 1.2; text-wrap: balance; }
-h1:focus { outline: none; }
+:is(h1, p):focus { outline: none; }
+h2 { margin: 2.25rem 0 .5rem; font-size: 1.1875rem; font-weight: 600; line-height: 1.3; }
 p { margin: 0 0 .875rem; }
 .lead { font-size: 1.1875rem; }
 .hint { color: var(--soft); font-size: .9375rem; }
@@ -59,7 +61,7 @@ footer { padding-block: 1rem 2rem; border-top: 1px solid var(--line); color: var
 
 /* -------------------------------------------------------------------------------------- what can be pressed */
 
-button, summary { cursor: pointer; }
+button, summary, .check { cursor: pointer; }
 button {
   min-height: 2.75rem;
   padding: .5rem 1rem;
@@ -77,10 +79,55 @@ button.quiet { min-height: 0; padding: 0; border-color: transparent; text-decora
 button.quiet:hover { background: none; }
 button:disabled { cursor: default; opacity: .6; }
 .lock { min-height: 2.25rem; padding-block: .25rem; }
-:is(button, summary):focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+:is(button, input, strong, summary):focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
 .buttons { display: flex; flex-wrap: wrap; gap: .75rem; margin-block: 1.25rem; }
+.buttons:not(:has(> :not([hidden]))) { display: none; } /* it has nothing to press */
 
-/* -------------------------------------------------------------------------------------- Ombre's programs */
+/* -------------------------------------------------------------------------------------- forms */
+
+fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+form > fieldset:disabled :is(input, label, .hint) { opacity: .6; }
+.field { margin-block: 1.125rem; }
+label { display: block; padding: 0; font-weight: 600; }
+.field .hint { margin: 0; }
+input:not([type="checkbox"]) {
+  display: block;
+  width: 100%;
+  min-height: 2.75rem;
+  margin-top: .375rem;
+  padding: .5rem .75rem;
+  border: 1px solid var(--soft);
+  border-radius: 3px;
+  background: var(--sheet);
+  color: inherit;
+  font: inherit;
+}
+[aria-invalid] { border-color: var(--madder); outline: 1px solid var(--madder); }
+.field .problem { margin: .375rem 0 0; }
+.check { display: flex; gap: .625rem; align-items: baseline; margin-block: 1rem; font-weight: 400; }
+.check input { flex: none; width: 1.125rem; height: 1.125rem; margin: 0; transform: translateY(.15em); accent-color: var(--press); }
+.check .hint { display: block; }
+
+/* A part that is folded away; its line says what it is for */
+.fold { border-block: 1px solid var(--line); }
+.fold + .fold { margin-top: -1px; }
+.fold > summary { padding-block: .75rem; font-weight: 600; }
+.fold > summary .hint { display: block; margin-inline-start: 1.125rem; font-weight: 400; }
+.fold > div { padding-bottom: 1.25rem; }
+.fold > div > :first-child { margin-top: .25rem; }
+section + .fold { margin-top: 2.25rem; }
+
+/* -------------------------------------------------------------------------------------- nodes and programs */
+
+.state { margin-bottom: .25rem; }
+.nodes { margin: 1rem 0; padding: 0; list-style: none; }
+.nodes:empty { display: none; }
+.nodes li { padding-block: .75rem; border-top: 1px solid var(--line); }
+.nodes strong { font-weight: 600; overflow-wrap: anywhere; }
+.nodes em { font-style: normal; color: var(--soft); }
+.nodes li > :is(.hint, .problem) { display: block; }
+.nodes .buttons { margin-block: .5rem 0; }
+.nodes button { min-height: 2.25rem; padding-block: .25rem; }
 
 code, pre { font: 400 .9375em/1.55 "Hyperlegible Mono", ui-monospace, monospace; overflow-wrap: anywhere; }
 pre { margin: .5rem 0 0; white-space: pre-wrap; }
@@ -94,6 +141,9 @@ pre { margin: .5rem 0 0; white-space: pre-wrap; }
 .programs .on { color: var(--ink); font-weight: 600; }
 .programs li > p { margin: .125rem 0 0; }
 
+@media (min-width: 40rem) {
+  .fold > div { margin-inline-start: 1.125rem; }
+}
 @media (max-width: 30rem) {
   body { font-size: 1rem; }
 }

@@ -107,6 +107,13 @@ type Setup struct {
 	Offline  bool // the node connects to no other computer
 }
 
+// Chain says how the node keeps Ombre's chain, and where it gets it.
+type Chain struct {
+	Folder string
+	Prune  bool     // it keeps only what wallets need
+	Peers  []string // nodes that it connects to besides those that it finds by itself, without names: it ends over one that it does not find
+}
+
 // common are the options that both servers take. The login is not among them: any account can read a program's options.
 func (s Setup) common(name string, port int) []string {
 	args := []string{
@@ -124,17 +131,26 @@ func (s Setup) common(name string, port int) []string {
 	return args
 }
 
-// Node is how the node is started. It keeps its chain in the wallet's folder.
-func (s Setup) Node(port int, login rpc.Login) guard.Program {
+// Node is how the node is started. It connects to other nodes, and lets none connect to it: it runs only as long as the
+// wallet, and nobody has to open a port for it.
+func (s Setup) Node(port int, login rpc.Login, chain Chain) guard.Program {
 	args := append(s.common(Node, port),
 		"--non-interactive",
-		"--data-dir", filepath.Join(s.Folder, "node"),
+		"--data-dir", chain.Folder,
 		"--no-zmq",
 		"--igd", "disabled", // it does not ask the router to open a port
 		"--check-updates", "disabled",
+		"--p2p-bind-ip", "", // then it does not listen
 	)
+	if chain.Prune {
+		args = append(args, "--prune-blockchain")
+	}
 	if s.Offline {
 		args = append(args, "--offline")
+	} else {
+		for _, peer := range chain.Peers {
+			args = append(args, "--add-priority-node", peer)
+		}
 	}
 	return guard.Program{
 		Name:     Node,
@@ -149,16 +165,19 @@ func (s Setup) Node(port int, login rpc.Login) guard.Program {
 	}
 }
 
-// Wallet is how the wallet program is started, for the wallets in a folder. It connects to the node on this computer and to
-// nobody else. (Its own option --offline would keep it from the node too.) config is a file that only this account can
-// read, with what Config returns: the node's login has no other way in that others cannot see.
-func (s Setup) Wallet(port int, login rpc.Login, nodePort int, config, wallets string) guard.Program {
+// Wallet is how the wallet program is started, for the wallets in a folder. The only node that it knows is the wallet's relay
+// (package nodes), on a port of this computer, and it connects to nobody else. (Its own option --offline would keep it from
+// the relay too.) config is a file that only this account can read, with what Config returns: the relay's login has no other
+// way in that others cannot see.
+func (s Setup) Wallet(port int, login rpc.Login, relay int, config, wallets string) guard.Program {
 	return guard.Program{
 		Name: Wallet,
 		Path: Path(s.Programs, Wallet),
 		Args: append(s.common(Wallet, port),
 			"--wallet-dir", wallets,
-			"--daemon-address", net.JoinHostPort("127.0.0.1", strconv.Itoa(nodePort)),
+			"--daemon-address", net.JoinHostPort("127.0.0.1", strconv.Itoa(relay)),
+			"--daemon-ssl", "disabled", // the relay is on this computer. It has https with the node behind it
+			"--untrusted-daemon", // that can be anybody's
 			"--config-file", config,
 			"--shared-ringdb-dir", filepath.Join(s.Folder, "ringdb"),
 			"--no-dns",
@@ -172,7 +191,7 @@ func (s Setup) Wallet(port int, login rpc.Login, nodePort int, config, wallets s
 }
 
 // Config is what the wallet program's configuration file holds.
-func Config(node rpc.Login) []byte { return []byte("daemon-login=" + node.String() + "\n") }
+func Config(relay rpc.Login) []byte { return []byte("daemon-login=" + relay.String() + "\n") }
 
 // FreePort finds a port of 127.0.0.1 that nobody listens on. It is below those that systems give to outgoing connections
 // (32768 and up), one of which could take it before the program that it is for.

@@ -22,7 +22,10 @@ import (
 	"git.code.sf.net/p/ombre/desktop-wallet/internal/browser"
 	"git.code.sf.net/p/ombre/desktop-wallet/internal/folder"
 	"git.code.sf.net/p/ombre/desktop-wallet/internal/guard"
+	"git.code.sf.net/p/ombre/desktop-wallet/internal/nodes"
 	"git.code.sf.net/p/ombre/desktop-wallet/internal/programs"
+	"git.code.sf.net/p/ombre/desktop-wallet/internal/rpc"
+	"git.code.sf.net/p/ombre/desktop-wallet/internal/settings"
 )
 
 const (
@@ -52,10 +55,13 @@ type Options struct {
 type app struct {
 	Options
 	setup   programs.Setup
+	network nodes.Network
 	log     *log.Logger
 	lock    *folder.Lock
 	guard   *guard.Guard
 	bridge  *bridge.Bridge
+	relay   *nodes.Relay // the wallet program's only node
+	door    rpc.Login    // to it
 	browser browser.Browser
 	profile string // of the browser
 
@@ -63,8 +69,17 @@ type app struct {
 	done   chan struct{} // closed when the loop has ended and takes no more events
 
 	// The loop only uses these.
+	settings           settings.Settings
+	notice             string // something about them that a person has to know
 	node, wallet, tool program
-	wanted             bool // the programs are to run
+	stale              bool      // the node runs with other settings than those of now
+	finding            bool      // other nodes for its next start
+	peers              *peers    // that were found for that
+	missing            []string  // names of other nodes that were not found
+	own                source    // the node on this computer, while it runs
+	others             []*source // the nodes of the list
+	used               *source   // the one that the wallet program uses, or nil
+	round              int       // of asking the nodes of the list
 	window             window
 	leaving            bool
 	lost               bool // the guard is gone, and nobody starts or stops programs any more
@@ -106,6 +121,9 @@ func (a *app) open() error {
 	}
 	a.log.Printf("Ombre wallet %s, %s, %s/%s", a.Version, a.Network, runtime.GOOS, runtime.GOARCH)
 	a.node, a.wallet, a.tool = program{name: programs.Node}, program{name: programs.Wallet}, program{name: programs.Tool}
+	if err := a.loadSettings(); err != nil {
+		return err
+	}
 	var err error
 	if a.browser, err = browser.Find(a.Browser); err != nil {
 		return err
@@ -122,6 +140,11 @@ func (a *app) open() error {
 		return err
 	}
 	go a.bridge.Serve()
+	a.door = rpc.NewLogin()
+	if a.relay, err = nodes.NewRelay(a.door, a.silent, a.log); err != nil {
+		return err
+	}
+	go a.relay.Serve()
 	if err := a.canBeAsked(); err != nil {
 		return err
 	}
@@ -139,6 +162,7 @@ func (a *app) open() error {
 	for _, p := range []*program{&a.node, &a.wallet, &a.tool} {
 		a.look(p)
 	}
+	a.post(a.rounds)
 	return nil
 }
 
@@ -169,6 +193,7 @@ func (a *app) folders() error {
 		a.Folder = a.in(a.Network)
 	}
 	a.setup = programs.Setup{Programs: a.Programs, Folder: a.Folder, Network: a.Network, Offline: a.Offline}
+	a.network = nodes.Networks[a.Network]
 	for _, name := range []string{"", "logs", "node", "run", "wallets"} {
 		if err := folder.Private(a.in(name)); err != nil {
 			return err
@@ -268,6 +293,9 @@ func (a *app) close() {
 	if a.guard != nil {
 		a.guard.Close()
 	}
+	if a.relay != nil {
+		a.relay.Close()
+	}
 	if a.lock == nil {
 		return // the folder belongs to another wallet
 	}
@@ -304,28 +332,34 @@ func (a *app) loop() {
 		(<-a.events)()
 		for a.advance() {
 		}
+		a.choose()
 		a.show()
 	}
 	close(a.done)
 }
 
-// advance does what comes next, one step at a time, and says whether there may be more to do at once. Programs start one
-// after another, the node first, and stop in the opposite order. When the wallet is left, the window goes last.
+// advance does what comes next, one step at a time, and says whether there may be more to do at once. The wallet program runs
+// as long as the wallet, and the node as long as it is switched on. When the wallet is left, the wallet program stops first,
+// then the node, and the window goes last.
 func (a *app) advance() bool {
-	run := a.wanted && !a.leaving
+	wallet := !a.leaving && !a.wallet.held
+	node := !a.leaving && !a.node.held && a.settings.Own.On && !a.stale
 	switch {
 	case a.lost || a.over:
-	case run && a.node.phase == stopped:
-		a.startNode()
-		return true
-	case run && a.node.phase == running && a.wallet.phase == stopped:
+	case wallet && a.wallet.phase == stopped:
 		a.startWallet()
 		return true
-	case !run && a.wallet.isOn():
+	case node && a.node.phase == stopped && !a.finding:
+		a.startNode()
+		return true
+	case !wallet && a.wallet.isOn():
 		a.stop(&a.wallet)
 		return true
-	case !run && a.wallet.isOff() && a.node.isOn():
+	case !node && a.node.isOn() && (!a.leaving || a.wallet.isOff()):
 		a.stop(&a.node)
+		return true
+	case a.stale && a.node.isOff():
+		a.stale = false
 		return true
 	case a.leaving && a.wallet.isOff() && a.node.isOff():
 		a.closeWindow()
@@ -394,17 +428,13 @@ func (a *app) told(r guard.Report) {
 // ------------------------------------------------------------------------------------------------ what the page asks for
 
 // Call does what the page asks for (bridge.Host).
-func (a *app) Call(name string, _ json.RawMessage) (any, error) {
-	call := map[string]func() error{
-		"start": a.start,
-		"stop":  func() error { a.wanted = false; return nil },
-		"quit":  func() error { a.leave("the page asked for it", 0); return nil },
-	}[name]
-	if call == nil {
-		return nil, fmt.Errorf("This wallet does not know what %q is.", name)
+func (a *app) Call(name string, params json.RawMessage) (any, error) {
+	do, err := a.wish(name, params)
+	if err != nil {
+		return nil, err
 	}
 	answer := make(chan error, 1)
-	a.post(func() { answer <- call() })
+	a.post(func() { answer <- do() })
 	select {
 	case err := <-answer:
 		return nil, err
@@ -413,33 +443,75 @@ func (a *app) Call(name string, _ json.RawMessage) (any, error) {
 	}
 }
 
-func (a *app) start() error {
-	switch {
-	case a.leaving:
-		return errors.New("The wallet is being closed.")
-	case !a.Offline:
-		return errors.New("This version starts Ombre's programs only when the wallet was started with --offline.")
+// wish reads what the page asks for, and returns what the loop has to do for it.
+func (a *app) wish(name string, params json.RawMessage) (func() error, error) {
+	var p struct {
+		On      bool
+		Address string
+		To      string
+		Folder  string
+		Prune   bool
+		Peers   []string
 	}
-	for _, p := range []*program{&a.node, &a.wallet} {
-		if p.phase == looking || p.phase == missing {
-			return fmt.Errorf("The wallet needs %s for this.", p.name)
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, errors.New("The wallet does not understand what the page asks for.")
+	}
+	change := func(how func(settings.Settings) (settings.Settings, error)) (func() error, error) {
+		return func() error {
+			next, err := how(a.settings)
+			if err != nil {
+				return err
+			}
+			return a.adopt(next)
+		}, nil
+	}
+	type set = settings.Settings
+	switch name {
+	case "quit":
+		return func() error { a.leave("the page asked for it", 0); return nil }, nil
+	case "again": // what has failed is to start again
+		return func() error { a.node.again(); a.wallet.again(); return nil }, nil
+	case "ask":
+		return func() error { a.askAll(); return nil }, nil
+	case "own":
+		return change(func(s set) (set, error) { return s.WithOwn(p.On), nil })
+	case "chain":
+		if _, err := settings.New(a.network).WithChain("", p.Prune, p.Peers); err != nil { // before a folder is made for it
+			return nil, err
 		}
+		folder, err := a.chainFolder(p.Folder)
+		if err != nil {
+			return nil, err
+		}
+		return change(func(s set) (set, error) { return s.WithChain(folder, p.Prune, p.Peers) })
+	case "proxy":
+		return change(func(s set) (set, error) { return s.WithProxy(p.Address) })
+	case "add":
+		return change(func(s set) (set, error) { return s.With(p.Address) })
+	case "change":
+		return change(func(s set) (set, error) { return s.Changed(p.Address, p.To) })
+	case "remove":
+		return change(func(s set) (set, error) { return s.Without(p.Address) })
+	case "switch":
+		return change(func(s set) (set, error) { return s.Switched(p.Address, p.On) })
+	case "first":
+		return change(func(s set) (set, error) { return s.Preferred(p.Address) })
 	}
-	a.node.forget()
-	a.wallet.forget()
-	a.wanted = true
-	return nil
+	return nil, fmt.Errorf("This wallet does not know what %q is.", name)
 }
 
 // state is what the page shows.
 type state struct {
-	Version  string  `json:"version"`
-	Network  string  `json:"network"`
-	Offline  bool    `json:"offline"`
-	Folder   string  `json:"folder"` // with Ombre's programs
-	Wanted   bool    `json:"wanted"`
-	Leaving  bool    `json:"leaving"`
-	Programs []shown `json:"programs"`
+	Version  string      `json:"version"`
+	Network  string      `json:"network"`
+	Offline  bool        `json:"offline"`
+	Notice   string      `json:"notice"`
+	Leaving  bool        `json:"leaving"`
+	Own      shownOwn    `json:"own"`
+	Nodes    []shownNode `json:"nodes"`
+	Proxy    string      `json:"proxy"`
+	Folder   string      `json:"folder"` // with Ombre's programs
+	Programs []shown     `json:"programs"`
 }
 
 type shown struct {
@@ -451,7 +523,10 @@ type shown struct {
 }
 
 func (a *app) show() {
-	s := state{Version: a.Version, Network: a.Network, Offline: a.Offline, Folder: a.Programs, Wanted: a.wanted, Leaving: a.leaving}
+	s := state{
+		Version: a.Version, Network: a.Network, Offline: a.Offline, Notice: a.notice, Leaving: a.leaving,
+		Own: a.showOwn(), Nodes: a.showNodes(), Proxy: a.settings.Proxy, Folder: a.Programs,
+	}
 	for _, p := range []*program{&a.node, &a.wallet, &a.tool} {
 		s.Programs = append(s.Programs, shown{p.name, p.version, p.phase, p.problem, append([]string{}, p.lines...)})
 	}
@@ -464,7 +539,7 @@ func sentence(text string) string {
 		return ""
 	}
 	text = strings.ToUpper(text[:1]) + text[1:]
-	if !strings.HasSuffix(text, ".") {
+	if !strings.HasSuffix(text, ".") && !strings.HasSuffix(text, "?") {
 		text += "."
 	}
 	return text

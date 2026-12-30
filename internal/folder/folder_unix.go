@@ -14,6 +14,8 @@ func mine(info os.FileInfo) bool {
 }
 
 func closed(info os.FileInfo) bool { return info.Mode().Perm()&0o077 == 0 }
+func open(info os.FileInfo) bool   { return info.Mode().Perm()&0o002 != 0 }
+func busy(error) bool              { return false }
 
 // take opens a file and locks it.
 func take(path string) (*os.File, error) {

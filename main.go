@@ -16,14 +16,14 @@ import (
 	"git.code.sf.net/p/ombre/desktop-wallet/ui"
 )
 
-const version = "0.1.2"
+const version = "0.1.3"
 
 const usage = `Ombre wallet %s
 
 ombre-wallet-gui [options]
 
   --network NAME   mainnet (the usual one), testnet or stagenet
-  --offline        Ombre's programs connect to no other computer
+  --offline        the wallet and Ombre's programs connect to no other computer
   --folder PATH    where the wallet keeps its files, in place of the usual folder; a test network has its own in it
   --programs PATH  the folder with ombred, ombre-wallet-rpc and ombre-wallet-cli, if it is not the wallet's own
   --browser NAME   chrome, firefox, opera or a path, in place of the first one that is installed

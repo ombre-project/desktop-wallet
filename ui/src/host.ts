@@ -2,7 +2,7 @@
  * The page's connection to the wallet program on this computer, which serves the page and runs Ombre's programs
  * (internal/bridge). It answers this window only. While the connection is open, the wallet knows that its window is.
  */
-import type { Call, State } from "./protocol";
+import type { Calls, State } from "./protocol";
 
 /** A sentence for the person who uses the page. */
 export class Problem extends Error {}
@@ -38,13 +38,13 @@ export class Host {
   }
 
   /** Asks the wallet for something. What comes of it is in the next states. */
-  async call(name: Call): Promise<void> {
+  async call<Name extends keyof Calls>(name: Name, what: Calls[Name]): Promise<void> {
     let answer: { problem?: string };
     try {
       const got = await fetch(`/call/${name}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: "{}",
+        body: JSON.stringify(what),
       });
       if (!got.ok) throw new Error(String(got.status));
       answer = await got.json();

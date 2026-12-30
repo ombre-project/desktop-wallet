@@ -84,7 +84,8 @@ jobs:
       - name: Check the wallet, with real windows
         run: ${{ matrix.desktop }} python tests/run-tests.py checks --ombre-bin build/ombre-release/${{ matrix.platform }} --expect ${{ matrix.browsers }}
 
-      # What follows is for one platform: the page itself, and every packet that a browser tries to send.
+      # What follows is for one platform: the page itself, every packet that a browser tries to send, and what takes a chain
+      # with coins in it.
       - name: Fetch Ombre's scripts for a test chain
         if: ${{ !cancelled() && matrix.platform == 'linux-x86_64' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,13 +98,13 @@ jobs:
           sparse-checkout-cone-mode: false
           path: build/ombre-source
           persist-credentials: false
-      - name: Build a test chain, and check the page
+      - name: Build a test chain, and check what needs one
         if: ${{ !cancelled() && matrix.platform == 'linux-x86_64' }}
         run: |
-          mv build/logs/checks.txt build/logs/checks-1.2.txt || true # there will be another log with this name
+          mv build/logs/checks.txt build/logs/checks-everywhere.txt || true # there will be another log with this name
           OMBRE=(--ombre build/ombre-source --ombre-bin build/ombre-release/linux-x86_64)
           python tests/run-tests.py chain "${OMBRE[@]}"
-          python tests/run-tests.py checks "${OMBRE[@]}" --only commit-1.1-check.py
+          python tests/run-tests.py checks "${OMBRE[@]}" --only commit-1.3-check.py:commit-1.1-check.py
 
       - name: Show the results
         if: ${{ !cancelled() }}

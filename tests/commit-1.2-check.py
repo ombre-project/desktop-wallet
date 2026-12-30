@@ -8,8 +8,8 @@
 #
 # It uses build/ombre-wallet-gui (build.py) and looks at
 #   options    what the wallet says at a terminal
-#   programs   Ombre's programs: how they are started, who can reach them, stopping and starting them again; and on
-#              Windows, what the page says when their manifests are missing
+#   programs   Ombre's programs: how they are started, who can reach them, stopping the node and starting it again; and
+#              on Windows, what the page says when their manifests are missing
 #   endings    every way in which the wallet can end, with an open wallet: what is open is stored, the node closes its
 #              database, and nothing goes on running
 #   again      starting the wallet while one runs, and right after one was killed
@@ -29,7 +29,7 @@ import sys
 if sys.version_info < (3, 15):
     sys.exit(f"This script needs Python 3.15 or newer; this is Python {sys.version.split()[0]}.")
 
-import argparse, contextlib, os, re, shutil, signal, socket, subprocess, time
+import argparse, contextlib, os, re, shutil, signal, subprocess, time
 from pathlib import Path
 
 import anywhere
@@ -101,7 +101,7 @@ class Checks:
     def programs(self) -> None:
         wallet = self.wallet("programs")
         page = wallet.start()
-        until(lambda: all(p["phase"] == "stopped" for p in page.state["programs"]), "version of each program")
+        until(lambda: [p["phase"] for p in page.state["programs"]] == ["stopped", "running", "stopped"], "program that runs by itself")
         told = subprocess.run([wallet.programs / f"ombred{c.EXE}", "--version"], stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8").stdout
         version = re.search(r"\(v(\S+)\)", told)[1]
         shown = {p["name"]: p["version"] for p in page.state["programs"]}
@@ -115,16 +115,16 @@ class Checks:
         took, info, first = time.monotonic() - begun, node("get_info"), block_0(node)
         check(
             first == BLOCK_0 and info["testnet"] and info["offline"] and info["height"] == 1,
-            f"ombred and ombre-wallet-rpc run ({took:.1f} s), offline, and block 0 is that of Ombre's testnet",
+            f"ombre-wallet-rpc runs by itself, and ombred when it is switched on ({took:.1f} s), offline; block 0 is that of Ombre's testnet",
             f"{first} {info}",
         )
         guard, ombres = wallet.guard(), {name: wallet.ombre(name) for name in OMBRES}
         family = [p.parent == guard.pid for p in ombres.values()]
         found = sorted((s.here.rpartition(":")[0], s.kind, s.pid) for s in wallet.kin[-1].look_at_sockets() if s.listens or s.kind == "udp")
-        wanted = sorted(("127.0.0.1", "tcp", pid) for pid in (wallet.process.pid, *(p.pid for p in ombres.values())))
+        wanted = sorted(("127.0.0.1", "tcp", pid) for pid in (wallet.process.pid, wallet.process.pid, *(p.pid for p in ombres.values())))
         check(
             family == [True, True] and found == wanted,
-            "the wallet's second process runs them; the wallet and they listen on one port of 127.0.0.1 each, and nobody else listens",
+            "the wallet's second process runs them; they listen on one port of 127.0.0.1 each, the wallet on two, and nobody else listens",
             f"{family} {found} {wanted}",
         )
         refusals = []
@@ -148,32 +148,34 @@ class Checks:
             private = {wallet.folder: 0o700, wallet.profile: 0o700, wallet.folder / "run/wallet.json": 0o600, wallet.folder / "logs/wallet.log": 0o600}
             modes = {path: path.stat().st_mode & 0o777 for path in private}
             check(modes == private, "only this account can look into the wallet's files", str(modes))
-        logins = {node.password, rpc.password}
-        page.press("stop")
-        page.wait_for("stopped", "stopped")
-        stopped, order = wallet.ombres(), [wallet.log().index(f"{name} has stopped") for name in reversed(OMBRES)]
+        login, wallet_pid = node.password, wallet.ombre("ombre-wallet-rpc").pid
+        page.press("own", on=False)
+        page.wait_for("stopped", "running")
+        stopped = [p.pid for p in wallet.ombres().values()]
         node, rpc = wallet.run_programs(page)
         check(
-            not stopped and order == sorted(order) and block_0(node) == BLOCK_0 and not logins & {node.password, rpc.password},
-            "Stop ends both, the node last; Start runs them again, with new logins",
-            f"{stopped} {order}",
+            stopped == [wallet_pid] == [wallet.ombre("ombre-wallet-rpc").pid] and block_0(node) == BLOCK_0 and node.password != login,
+            "the node can be stopped and started again, with a new login, while ombre-wallet-rpc goes on",
+            f"{stopped} {wallet_pid}",
         )
-        c.end(wallet.ombre("ombred"))
-        page.wait_for("stopped", "stopped")
-        problem = page.state["programs"][0]["problem"]
-        wallet.run_programs(page)
-        check(
-            problem.startswith("It stopped by itself") and not page.state["programs"][0]["problem"],
-            "when the node is killed, the page says so, and it can be started again",
-            problem,
-        )
-        page.press("stop")
-        page.press("start")
+        for name, others in (("ombred", ("stopped", "running")), ("ombre-wallet-rpc", ("running", "stopped"))):
+            c.end(wallet.ombre(name))
+            page.wait_for(*others)
+            problem = page.state["programs"][OMBRES.index(name)]["problem"]
+            page.press("again")
+            page.wait_for("running", "running")
+            check(
+                problem.startswith("It stopped by itself") and not any(p["problem"] for p in page.state["programs"]),
+                f"when {name} is killed, the page says so, the other one goes on, and it can be started again",
+                problem,
+            )
+        page.press("own", on=False)
+        page.press("own", on=True)
         page.press("quit")
         code, took, left = wallet.ended()
         check(
             code == 0 and not left and page.over == "closed" and not wallet.profile.exists(),
-            f"Quit ends all, even while the programs stop or start ({took:.1f} s), and the browser's folder is removed",
+            f"Quit ends all, even while the node stops or starts ({took:.1f} s), and the browser's folder is removed",
             f"{code} {left} {page.over}",
         )
         if c.WINDOWS:
@@ -257,6 +259,9 @@ class Checks:
             last = [(wallet.log(program).rstrip().splitlines() or [""])[-1] for program in OMBRES]
             stored = [last[0].endswith("Cryptonote protocol stopped successfully"), last[1].endswith("Successfully saved")]
             tidy = wanted == killed or not wallet.profile.exists() and not list((wallet.folder / "run").iterdir())
+            if wanted == 0:  # the wallet has stopped them itself, the node last
+                order = [wallet.log().rindex(line) for line in ("ombre-wallet-rpc has stopped", "ombred is asked to stop", "ombred has stopped")]
+                tidy = tidy and order == sorted(order)
             if c.WINDOWS and name.startswith("both"):  # nobody is left who could ask the programs: Windows ends them
                 good, what = not any(stored), "Windows ends the programs at once"
             else:
@@ -362,9 +367,9 @@ class Checks:
 
     @staticmethod
     def main_process(wallet: Wallet) -> c.Process:
-        """The browser's first process: the guard has started it."""
-        guard = wallet.guard()
-        return next(p for p in wallet.processes() if p.parent == guard.pid)
+        """The browser's first process: the guard has started it, as it has Ombre's programs."""
+        guard, others = wallet.guard(), {p.pid for p in wallet.ombres().values()}
+        return next(p for p in wallet.processes() if p.parent == guard.pid and p.pid not in others)
 
     # ------------------------------------------------------------------------------------ all that was seen
     def seen(self) -> None:

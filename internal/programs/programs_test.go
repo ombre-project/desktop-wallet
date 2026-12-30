@@ -113,18 +113,18 @@ func program(t *testing.T, resources string) []byte {
 }
 
 func TestNoSecretsInOptions(t *testing.T) {
-	node, wallet := rpc.NewLogin(), rpc.NewLogin()
+	node, wallet, relay := rpc.NewLogin(), rpc.NewLogin(), rpc.NewLogin()
 	for _, network := range Networks {
 		s := Setup{Programs: "/programs", Folder: "/folder", Network: network, Offline: network == "testnet"}
-		n, w := s.Node(21000, node), s.Wallet(21001, wallet, 21000, "/folder/wallet.conf", "/folder/wallets")
+		n, w := s.Node(21000, node, Chain{Folder: "/chain"}), s.Wallet(21001, wallet, 21002, "/folder/wallet.conf", "/folder/wallets")
 		options := strings.Join(append(append([]string{n.Path, w.Path}, n.Args...), w.Args...), " ")
-		for _, login := range []rpc.Login{node, wallet} {
+		for _, login := range []rpc.Login{node, wallet, relay} {
 			if _, password, _ := strings.Cut(login.String(), ":"); len(password) != 64 || strings.Contains(options, password) {
 				t.Errorf("%s: a login of %d characters is in the options %s", network, len(password), options)
 			}
 		}
 		if !slices.Contains(n.Env, "RPC_LOGIN="+node.String()) || !slices.Contains(w.Env, "RPC_LOGIN="+wallet.String()) ||
-			string(Config(node)) != "daemon-login="+node.String()+"\n" {
+			string(Config(relay)) != "daemon-login="+relay.String()+"\n" {
 			t.Errorf("%s: a program does not get its login", network)
 		}
 		for _, args := range [][]string{n.Args, w.Args} {
@@ -137,9 +137,30 @@ func TestNoSecretsInOptions(t *testing.T) {
 		if slices.Contains(n.Args, "--offline") != s.Offline || slices.Contains(w.Args, "--offline") {
 			t.Errorf("%s: only the node is to know that it stays offline: %v, %v", network, n.Args, w.Args)
 		}
+		if at := slices.Index(w.Args, "--daemon-address"); at < 0 || w.Args[at+1] != "127.0.0.1:21002" || !slices.Contains(w.Args, "--untrusted-daemon") {
+			t.Errorf("%s: the wallet program knows another node than the relay, or trusts it: %v", network, w.Args)
+		}
 	}
 	if node == wallet {
 		t.Error("two logins are the same")
+	}
+}
+
+func TestChain(t *testing.T) {
+	s := Setup{Programs: "/programs", Folder: "/folder", Network: "testnet"}
+	args := func(c Chain) string { return " " + strings.Join(s.Node(21000, rpc.NewLogin(), c).Args, " ") + " " }
+	for _, text := range []string{" --data-dir /chain ", " --p2p-bind-ip  "} { // an empty text follows the second one
+		if !strings.Contains(args(Chain{Folder: "/chain"}), text) {
+			t.Errorf("%q is not among the options", text)
+		}
+	}
+	plain, full := args(Chain{Folder: "/chain"}), args(Chain{Folder: "/chain", Prune: true, Peers: []string{"5.6.7.8", "1.2.3.4:5"}})
+	if strings.Contains(plain, "--prune") || strings.Contains(plain, "--add") || full != plain+"--prune-blockchain --add-priority-node 5.6.7.8 --add-priority-node 1.2.3.4:5 " {
+		t.Errorf("%s\n%s", plain, full)
+	}
+	s.Offline = true
+	if got := args(Chain{Folder: "/chain", Peers: []string{"5.6.7.8"}}); got != plain+"--offline " {
+		t.Errorf("offline: %s", got)
 	}
 }
 

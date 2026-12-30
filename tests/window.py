@@ -9,11 +9,12 @@
 #   browser = Browser("/usr/bin/chromium", folder)      the script is browser.script; the wallet is started with it
 #   browser.connect(lambda: wallet.poll() is None)
 #   window = browser.window(1)
-#   window.wait_text("Ombre's programs"); window.click("Start")
+#   window.wait_text("On this computer"); window.click("Start it")
+#   window.fill("Address of a node", "192.168.1.10"); window.enter()
 #
 # A browser that runs already and is started again opens a second window, in the first process. Without windows on the
 # screen neither browser does that, so there the check does it in their place.
-import errno, json, os, queue, re, shlex, socket, sys, threading, time, urllib.parse
+import base64, errno, json, os, queue, re, shlex, socket, sys, threading, time, urllib.parse
 from pathlib import Path
 
 CHROMIUM = ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser")  # names on PATH, as the wallet has them
@@ -65,7 +66,7 @@ def stand_in(program: str, folder: str, show: str, *options: str) -> None:
 
 # ---------------------------------------------------------------------------------------- both browsers
 class Window:
-    """One window with the wallet's page. A browser's own class has run() and _press()."""
+    """One window with the wallet's page. A browser's own class has run(), _press(), _type() and enter()."""
 
     def text(self) -> str:
         """What the page shows, as text."""
@@ -84,15 +85,48 @@ class Window:
     def wait_text(self, text: str, seconds: float = 30) -> None:
         self.wait(f"document.body.innerText.includes({json.dumps(text)})", f"text {text!r}", seconds)
 
-    def can_press(self, name: str) -> bool:
-        return self.run(f"[...document.querySelectorAll('button')].some(b => b.innerText === {json.dumps(name)} && b.checkVisibility() && !b.disabled)")
+    @staticmethod
+    def _find(name: str, near: str) -> str:
+        """JavaScript for the button that has this text and can be used, or for the line of a part that is folded away. With
+        `near`, it is the one in the entry of a list that has this title."""
+        entry = f"[...document.querySelectorAll('li')].find(li => li.querySelector('strong').textContent === {json.dumps(near)})"
+        text = "(b.matches('summary') && b.firstElementChild || b).innerText.trim()"
+        return f"[...({entry if near else 'document'})?.querySelectorAll('button, summary') ?? []].find(b => {text} === {json.dumps(name)} && b.checkVisibility() && !b.disabled)"
 
-    def click(self, name: str, seconds: float = 30) -> None:
-        """Clicks the button with this text, once it can be used."""
-        name = json.dumps(name)
-        there = f"[...document.querySelectorAll('button, summary')].some(b => b.innerText.trim() === {name} && b.checkVisibility() && !b.disabled)"
-        self.wait(there, f"button {name} that can be used", seconds)
-        self._press(json.loads(name))
+    def can_press(self, name: str, near: str = "") -> bool:
+        return self.run(f"!!{self._find(name, near)}")
+
+    def click(self, name: str, seconds: float = 30, near: str = "") -> None:
+        """Clicks the button with this text, once it can be used. What a line unfolds is there afterwards, or away again."""
+        self.wait(f"!!{self._find(name, near)}", f"button {name!r} that can be used", seconds)
+        is_open = f"{self._find(name, near)}?.parentElement.open"  # only <details> has this
+        before = self.run(f"{is_open} ?? null")
+        self._press(self._find(name, near), name)
+        if before is not None:
+            self.wait(f"{is_open} === {json.dumps(not before)}", f"{name!r} that is {'folded' if before else 'unfolded'}", seconds)
+
+    @staticmethod
+    def _field(label: str) -> str:
+        """JavaScript for the input whose label begins like this."""
+        return f"[...document.querySelectorAll('label')].find(l => l.textContent.startsWith({json.dumps(label)}) && l.checkVisibility())?.control"
+
+    def _in(self, label: str, what: str):
+        """Does something with a field, once the page shows it. In `what`, which is JavaScript, it is `i`."""
+        self.wait(f"!!{self._field(label)}", f"field {label!r}")
+        return self.run(f"(i => {what})({self._field(label)})")
+
+    def fill(self, label: str, text: str) -> None:
+        """Types into a field, in place of what is in it."""
+        self._in(label, "{ i.scrollIntoView({ block: 'center', behavior: 'instant' }); i.focus(); i.select(); }")
+        self._type(text)
+
+    def filled(self, label: str) -> str:
+        """What is in a field."""
+        return self._in(label, "i.value")
+
+    def complaint(self, label: str) -> str:
+        """What the page says is wrong with a field, or ""."""
+        return self._in(label, "i.getAttribute('aria-invalid') ? document.getElementById(i.getAttribute('aria-describedby').split(' ').at(-1)).innerText : ''")
 
 
 def Browser(program: str, folder: Path, show: bool = False):
@@ -299,9 +333,9 @@ class ChromiumWindow(Window):
             raise WindowError(f"{expression[:100]}: {d.get('exception', {}).get('description', d['text'])}")
         return answer["result"].get("value")
 
-    def _press(self, name: str) -> None:
+    def _press(self, find: str, name: str) -> None:
         place = f"""(async () => {{
-          const e = [...document.querySelectorAll("button, summary")].find(b => b.innerText.trim() === {json.dumps(name)});
+          const e = {find};
           if (!e) return null;
           e.scrollIntoView({{ block: "center", behavior: "instant" }});
           await new Promise((next) => setTimeout(next, 30));
@@ -315,6 +349,32 @@ class ChromiumWindow(Window):
             time.sleep(0.05)
         for step, button, count in (("mouseMoved", "none", 0), ("mousePressed", "left", 1), ("mouseReleased", "left", 1)):
             self.browser.post("Input.dispatchMouseEvent", {"type": step, "x": at[0], "y": at[1], "button": button, "clickCount": count}, self.session)
+
+    def _type(self, text: str) -> None:
+        if text:
+            self.send("Input.insertText", {"text": text})
+        else:
+            self._key("Delete", 46)
+
+    def _key(self, key: str, code: int, text: str = "") -> None:
+        for step in ("keyDown", "keyUp"):
+            self.send("Input.dispatchKeyEvent", {"type": step, "key": key, "code": key, "windowsVirtualKeyCode": code, "text": text if step == "keyDown" else ""})
+
+    def enter(self) -> None:
+        """Presses the Enter key."""
+        self._key("Enter", 13, "\r")
+
+    def picture(self, file: Path, width: int = 900, dark: bool = False) -> None:
+        """Writes a picture of the whole page into a .png file."""
+        self.send("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": "dark" if dark else "light"}]})
+        self.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+        self.run("new Promise(next => requestAnimationFrame(() => requestAnimationFrame(next)))")
+        height = self.send("Page.getLayoutMetrics")["cssContentSize"]["height"]
+        clip = {"x": 0, "y": 0, "width": width, "height": height, "scale": 1}
+        data = self.send("Page.captureScreenshot", {"format": "png", "captureBeyondViewport": True, "clip": clip})["data"]
+        file.write_bytes(base64.b64decode(data))
+        self.send("Emulation.clearDeviceMetricsOverride")
+        self.send("Emulation.setEmulatedMedia", {"features": []})
 
     def reload(self) -> None:
         self.run("window.beforeReload = true")
@@ -432,15 +492,27 @@ class FirefoxWindow(Window):
                     raise
                 time.sleep(0.05)
 
-    def _press(self, name: str) -> None:
-        find = {"using": "xpath", "value": f"//*[self::button or self::summary][normalize-space()={json.dumps(name)}]"}
+    def _press(self, find: str, name: str) -> None:
         with self.browser.lock:
-            [element] = self.send("WebDriver:FindElement", find).values()
+            [element] = self.run(find).values()
             try:
                 self.send("WebDriver:ElementClick", {"id": element})
             except WindowError:
                 if name != "Quit":  # the wallet may have closed the browser before it answers. The checks look at that
                     raise
+
+    def _type(self, text: str) -> None:
+        with self.browser.lock:
+            [element] = self.run("document.activeElement").values()
+            self.send("WebDriver:ElementClear", {"id": element})
+            if text:
+                self.send("WebDriver:ElementSendKeys", {"id": element, "text": text})
+
+    def enter(self) -> None:
+        """Presses the Enter key."""
+        with self.browser.lock:
+            [element] = self.run("document.activeElement").values()
+            self.send("WebDriver:ElementSendKeys", {"id": element, "text": "\ue007"})
 
     def reload(self) -> None:
         self.send("WebDriver:Refresh")

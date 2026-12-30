@@ -41,6 +41,8 @@ def free_port() -> int:
     (32768 and up): one of them could take it before the program that it is for."""
     for port in random.sample(range(21_000, 29_000), 1_000):
         with socket.socket() as s:
+            if sys.platform != "win32":  # a program that another thread is starting may keep a copy for a moment: that does no harm then
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 s.bind(("127.0.0.1", port))
             except OSError:

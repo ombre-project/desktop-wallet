@@ -4,7 +4,7 @@
 #
 #   wallet = Wallet(folder, programs)
 #   page = wallet.start()                 the stand-in; or wallet.start("firefox"), which returns None
-#   page.press("start"); page.wait_for("running", "running")
+#   page.press("own", on=True); page.wait_for("running", "running")
 #   wallet.rpc("ombred")("get_info")
 #   page.press("quit"); wallet.ended()
 import contextlib, hashlib, http.client, json, os, re, subprocess, sys, threading, time
@@ -74,10 +74,11 @@ class Page:
         finally:
             connection.close()
 
-    def press(self, button: str) -> str:
-        """Asks the wallet for what a button of the page is for: start, stop or quit. Returns what it has against that."""
+    def press(self, button: str, **what) -> str:
+        """Asks the wallet for what a button or a form of the page is for, such as "own" with on=True: the node on this
+        computer (internal/app/app.go has them all). Returns what the wallet has against that."""
         headers = self.own | {"Origin": f"http://{self.address}", "Content-Type": "application/json"}
-        status, _, answer = self.ask("POST", f"/call/{button}", headers, "{}")
+        status, _, answer = self.ask("POST", f"/call/{button}", headers, json.dumps(what))
         return json.loads(answer).get("problem", "") if status == 200 else f"status {status}"
 
     def phases(self) -> list[str]:
@@ -152,6 +153,7 @@ class Wallet:
         self.starts = 0
         self.secrets: set[str] = set()  # all that no command line and no log may have
         self.kin: list[Kin] = []
+        self.shown: Page | None = None  # the last one
 
     def wrap(self) -> Path:
         """Scripts in place of Ombre's programs: each notes the login that it is given, and becomes the program."""
@@ -166,7 +168,7 @@ class Wallet:
     def command(self, *options: str) -> list[str]:
         return [str(PROGRAM.resolve()), "--network", "testnet", "--offline", "--programs", str(self.given), "--folder", str(self.home), *options]
 
-    def start(self, browser: str = "", helper: str = "") -> Page | None:
+    def start(self, browser: str = "", helper: str = "", options: tuple[str, ...] = ()) -> Page | None:
         """Starts the wallet with a browser, or with the stand-in, and then returns the page. For `helper` see tests/stand-in."""
         self.starts += 1
         self.helper = helper
@@ -176,7 +178,7 @@ class Wallet:
         self.log_before = len(self.log())
         with open(self.stage / "output.txt", "w") as output:
             self.process = subprocess.Popen(
-                self.command("--browser", self.browser), env=self.environment(), stdin=subprocess.DEVNULL, stdout=output, stderr=output
+                self.command("--browser", self.browser, *options), env=self.environment(), stdin=subprocess.DEVNULL, stdout=output, stderr=output
             )
         if self not in Wallet.running:
             Wallet.running.append(self)
@@ -215,7 +217,7 @@ class Wallet:
     def page(self, number: int = 1) -> Page:
         """The page of a start of the stand-in."""
         self.started(number)
-        page = Page((self.profile / "start.html").read_text())
+        self.shown = page = Page((self.profile / "start.html").read_text())
         self.secrets |= {page.code, page.key.partition("=")[2], self.knock()}
         return page
 
@@ -263,9 +265,10 @@ class Wallet:
         return Rpc(int(re.search(r"--rpc-bind-port (\d+)", p.command)[1]), login)
 
     def run_programs(self, page: Page) -> tuple[Rpc, Rpc]:
-        """Starts Ombre's programs, and waits until they run."""
-        page.wait_for("stopped", "stopped")
-        if problem := page.press("start"):
+        """Switches the node on this computer on, unless it is, and waits until both programs run. The wallet program starts
+        by itself."""
+        until(lambda: page.phases()[0] not in ("", "missing"), "node that can be started")
+        if problem := page.press("own", on=True):
             raise RuntimeError(problem)
         page.wait_for("running", "running")
         return self.rpc("ombred"), self.rpc("ombre-wallet-rpc")

@@ -4,8 +4,8 @@
  */
 import { h, put, write } from "./dom";
 import { Ending, Host } from "./host";
-import { band, button, buttons, message } from "./parts";
-import { programsScreen } from "./programs";
+import { nodesScreen } from "./nodes";
+import { Band, button, buttons, message } from "./parts";
 import type { State } from "./protocol";
 
 export interface Screen {
@@ -42,7 +42,7 @@ class App {
   constructor(root: HTMLElement) {
     put(
       root,
-      h("header", {}, band(), h("div", { class: "top" }, h("p", { class: "brand" }, "Ombre wallet"), this.quit)),
+      h("header", {}, new Band().element, h("div", { class: "top" }, h("p", { class: "brand" }, "Ombre wallet"), this.quit)),
       this.testnet,
       this.notice,
       this.place,
@@ -51,7 +51,7 @@ class App {
   }
 
   private home(): void {
-    this.show(programsScreen(this.host));
+    this.show(nodesScreen(this.host));
   }
 
   private show(screen: Screen): void {
@@ -69,14 +69,14 @@ class App {
     write(this.testnet, `This is Ombre's ${state.network}: its coins are for trying things out and have no value.`);
     this.quit.disabled = state.leaving;
     write(this.quit, state.leaving ? "Closing…" : "Quit");
-    write(this.notice, state.leaving ? "The wallet is closing. Ombre's programs store what they have." : "");
+    write(this.notice, state.leaving ? "The wallet is closing. Ombre's programs store what they have." : state.notice);
     if (this.shown) this.shown.update?.(state);
     else this.home();
   }
 
   private async leave(): Promise<void> {
     try {
-      await this.host.call("quit");
+      await this.host.call("quit", {});
     } catch (error) {
       write(this.notice, (error as Error).message);
     }

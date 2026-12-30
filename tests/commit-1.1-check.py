@@ -132,23 +132,24 @@ class Checks:
         app = self.app("page")
         begun = time.monotonic()
         window = app.start()
-        window.wait("document.querySelector('.programs .phase')?.innerText === 'Not running'", "versions")
+        app.wait_phases(window, "Not running", "Running")
+        window.click("Ombre's programs")
         text = window.text()
         version = subprocess.run([self.programs / "ombred", "--version"], capture_output=True, text=True).stdout
         version = re.search(r"\(v(\S+)\)", version)[1]
         check(
             window.run("document.title") == "Ombre wallet"
-            and app.phases(window) == ["Not running", "Not running", "Found"]
+            and app.phases(window) == ["Not running", "Running", "Found"]
             and text.count(f"Version {version}") == 3
             and f"Version {VERSION}." in text
             and "This is Ombre's testnet" in text
-            and window.can_press("Start")
-            and not window.can_press("Stop"),
+            and window.can_press("Start it")
+            and not window.can_press("Stop it"),
             "the wallet opens a window, which shows Ombre's three programs with their versions, and that this is the testnet",
             text,
         )
         window.reload()
-        window.wait("document.querySelector('.programs .phase')?.innerText === 'Not running'", "versions")
+        app.wait_phases(window, "Not running", "Running")
         address = f"http://{app.address}/"
         elsewhere = [url for url in window.requests if not url.startswith((address, "file:///"))]
         fonts = window.run("document.fonts.ready.then(all => [...all].map(f => f.family + f.weight + f.status))")
@@ -252,7 +253,7 @@ class Checks:
         info = node("get_info")
         check(
             info["height"] == self.record["height"] and info["top_block_hash"] == self.record["last_hash"] and info["testnet"] and info["offline"],
-            f"Start runs ombred and ombre-wallet-rpc ({took:.1f} s), with the chain that is in the wallet's folder",
+            f"ombre-wallet-rpc runs by itself, and ombred when it is switched on ({took:.1f} s), with the chain that is in the wallet's folder",
             f"{info}",
         )
         guard, ombres = app.guard(), app.ombres()
@@ -266,8 +267,8 @@ class Checks:
         open_ones = [s for s in d.sockets() if s.number in numbers and (s.listens or s.kind.startswith("udp"))]
         by_name = sorted(numbers[s.number] for s in open_ones)
         check(
-            all(s.here.startswith("127.0.0.1:") and s.kind == "tcp" for s in open_ones) and by_name == ["ombre-wallet-gui", "ombre-wallet-rpc", "ombred"],
-            "the wallet and the two programs listen on one port of 127.0.0.1 each, and nobody else listens at all",
+            all(s.here.startswith("127.0.0.1:") and s.kind == "tcp" for s in open_ones) and by_name == ["ombre-wallet-gui"] * 2 + ["ombre-wallet-rpc", "ombred"],
+            "the two programs listen on one port of 127.0.0.1 each, the wallet on two, for its page and for the wallet program, and nobody else listens at all",
             f"{by_name} {open_ones}",
         )
         refusals = {}
@@ -292,40 +293,42 @@ class Checks:
         balance, height = wallet("get_balance")["balance"], wallet("get_height")["height"]
         check(
             balance == coins and height == self.record["height"] and not (app.folder / "run/wallet-rpc.conf").exists(),
-            "ombre-wallet-rpc reaches the node with the login from a file that is gone by now, and finds a wallet's coins",
+            "ombre-wallet-rpc reaches the node through the wallet, with a login from a file that is gone by now, and finds a wallet's coins",
             f"{balance} {height} {list((app.folder / 'run').iterdir())}",
         )
-        logins = {node.password, wallet.password}
-        window.click("Stop")
-        app.wait_phases(window, "Not running", "Not running")
-        stopped, log = app.ombres(), app.log()
-        order = [log.index(f"{name} has stopped") for name in ("ombre-wallet-rpc", "ombred")]
+        login, wallet_pid = node.password, app.ombres()["ombre-wallet-rpc"].pid
+        window.click("Stop it")
+        app.wait_phases(window, "Not running", "Running")
+        stopped = [p.pid for p in app.ombres().values()]
         node, wallet = app.run_programs(window)
         check(
-            not stopped
-            and order == sorted(order)
+            stopped == [wallet_pid] == [app.ombres()["ombre-wallet-rpc"].pid]
             and node("get_info")["top_block_hash"] == self.record["last_hash"]
-            and not logins & {node.password, wallet.password},
-            "Stop ends both, the node last; Start runs them again, with new logins",
-            f"{stopped} {order}",
+            and node.password != login
+            and wallet("refresh") is not None,
+            "the node can be stopped and started again, with a new login, while ombre-wallet-rpc goes on and finds it again",
+            f"{stopped} {wallet_pid}",
         )
-        window.click("Stop")
-        window.click("Start", 60)  # it waits until it can be pressed
+        window.click("Stop it")
+        window.click("Start it", 60)  # it waits until it can be pressed
         app.wait_phases(window, "Running", "Running")
         window.click("Quit")
         code, took, left = app.ended()
-        check(code == 0 and not left, f"Quit ends the wallet, the programs and the browser ({took:.1f} s)", f"{code} {left}")
+        log = app.log()
+        order = [log.rindex(line) for line in ("ombre-wallet-rpc has stopped", "ombred is asked to stop", "ombred has stopped")]
+        check(code == 0 and not left and order == sorted(order), f"Quit ends the wallet, the programs, the node last, and the browser ({took:.1f} s)", f"{code} {left} {order}")
 
         online = self.app("online")
         window = online.start("--offline=false")
-        window.wait("document.querySelector('.programs .phase')?.innerText === 'Not running'", "versions")
-        shown = window.can_press("Start"), "only when the wallet was started with --offline" in window.text()
-        status, answer = call(online, "start")
-        time.sleep(0.5)
+        node, _ = online.run_programs(window)
+        window.wait_text("It has found no other node so far.")
+        numbers = {number: p.name for p in online.processes() for number in p.sockets()}
+        listeners = sorted(numbers[s.number] for s in d.sockets() if s.number in numbers and s.listens)
+        info = node("get_info")
         check(
-            shown == (False, True) and status == 200 and "--offline" in answer and not online.ombres(),
-            "without --offline this version starts no program",
-            f"{shown} {status} {answer}",
+            not info["offline"] and not info["synchronized"] and listeners == ["ombre-wallet-gui"] * 2 + ["ombre-wallet-rpc", "ombred"],
+            "without --offline the node looks for others, and does not listen for them",
+            f"{info} {listeners}",
         )
         window.click("Quit")
         online.ended()
@@ -338,7 +341,7 @@ class Checks:
     def stranger_checks(self, other: Listener) -> None:
         app = self.app("strangers")
         window = app.start(reach=f"127.0.0.1:{other.address[1]}")
-        window.wait("document.querySelector('.programs .phase')?.innerText === 'Not running'", "versions")
+        app.wait_phases(window, "Not running", "Running")
         key = "ombre=" + app.browser.cookies()[0]["value"]
         app.secrets.add(key[6:])
         at = app.address
@@ -440,11 +443,11 @@ Promise.allSettled([fetch(u + "/events", c), fetch(u + "/call/quit", {{ ...c, me
             str(second),
         )
         first.reload()
-        first.wait("document.querySelector('.programs .phase')?.innerText === 'Not running'", "versions")
+        app.wait_phases(first, "Not running", "Running")
         slow.unlink()
         window = app.browser.window(2)
         app.secrets |= {app.browser.code(2), old[6:]}
-        window.wait("document.querySelector('.programs .phase')?.innerText === 'Not running'", "versions")
+        app.wait_phases(window, "Not running", "Running")
         first.wait_text("The wallet is in another window")
         buttons = first.can_press("Quit"), window.can_press("Quit")
         status = ask(app.address, "GET", "/", {"Cookie": old, "Sec-Fetch-Site": "same-origin"})[0]
@@ -466,8 +469,7 @@ Promise.allSettled([fetch(u + "/events", c), fetch(u + "/call/quit", {{ ...c, me
         )
         first.close()
         time.sleep(1)
-        window.click("Start")
-        app.wait_phases(window, "Running", "Running")
+        app.run_programs(window)
         window.click("Quit")
         code, _, left = app.ended()
         check(code == 0 and not left, "the window before can be closed, and the newer one goes on", f"{code} {left}")
@@ -480,12 +482,15 @@ Promise.allSettled([fetch(u + "/events", c), fetch(u + "/call/quit", {{ ...c, me
         self.put(folder / "ombred", "echo \"Monero 'Fluorine Fermi' (v0.18.4.0-release)\"")
         self.put(folder / "ombre-wallet-rpc", "echo 'it cannot work'; exit 1")
         window = app.start()
-        window.wait("[...document.querySelectorAll('.programs .phase')].filter(e => e.innerText === 'Not found').length === 3", "programs that are not found")
+        window.wait("[...document.querySelectorAll('.programs .phase')].filter(e => e.textContent === 'Not found').length === 3", "programs that are not found")
         text = window.text()
+        window.click("Ombre's programs")
         check(
-            all(said in text for said in ("It is not one of Ombre's programs.", "It does not run: exit status 1.", "It is not there."))
-            and not window.can_press("Start")
-            and "ombred" in call(app, "start")[1],
+            "ombred, cannot be used.\n\nIt is not one of Ombre's programs." in text
+            and "The wallet program does not work. It does not run: exit status 1." in text
+            and "It is not there." in window.text()
+            and not window.can_press("Start it")
+            and "The wallet needs ombred for this." in call(app, "own", '{"on": true}')[1],
             "programs that are missing, do not run or are another coin's are told, and cannot be started",
             text,
         )
@@ -500,27 +505,36 @@ Promise.allSettled([fetch(u + "/events", c), fetch(u + "/call/quit", {{ ...c, me
             f'[ "$1" = --version ] && exec "{self.programs / "ombred"}" --version\necho "There is no space left"; echo "for the chain" >&2; exit 3',
         )
         window = app.start()
-        window.click("Start")
+        window.click("Start it")
         window.wait_text("It stopped by itself (exit status 3).")
         window.click("What it said last")
         window.wait_text("There is no space left\nfor the chain")
         self.put(folder / "ombred", f'exec "{self.programs / "ombred"}" "$@"')
-        app.run_programs(window)
+        window.click("Start it again")
+        app.wait_phases(window, "Running", "Running")
         check(
             "It stopped by itself" not in window.text() and "What it said last" not in window.text(),
             "the page tells why a program did not start and what it said, and it can be started again",
             window.text(),
         )
-        for name, other in (("ombred", "ombre-wallet-rpc"), ("ombre-wallet-rpc", "ombred")):
-            os.kill(app.ombres()[name].pid, signal.SIGKILL)
+        for name, other, left in (("ombred", "ombre-wallet-rpc", ("Not running", "Running")), ("ombre-wallet-rpc", "ombred", ("Running", "Not running"))):
+            before = {name: p.pid for name, p in app.ombres().items()}
+            os.kill(before[name], signal.SIGKILL)
             window.wait_text("It stopped by itself (signal: killed).")
-            app.wait_phases(window, "Not running", "Not running")
-            gone = not app.ombres()
+            app.wait_phases(window, *left)
+            text = window.text()
+            window.click("Start it again")
             node, wallet = app.run_programs(window)
+            after = {name: p.pid for name, p in app.ombres().items()}
             check(
-                gone and node("get_info")["height"] == 1 and "It stopped" not in window.text(),
-                f"when {name} is killed, the page says so, {other} is stopped too, and both can be started again",
-                f"{gone} {window.text()}",
+                before[other] == after[other]
+                and before[name] != after[name]
+                and node("get_info")["height"] == 1
+                and wallet("get_version")["version"] > 0
+                and ("The wallet program does not work." in text) == (name == "ombre-wallet-rpc")
+                and "It stopped" not in window.text(),
+                f"when {name} is killed, the page says so, {other} goes on, and it can be started again",
+                f"{before} {after} {window.text()}",
             )
         window.click("Quit")
         app.ended()
@@ -656,7 +670,7 @@ Promise.allSettled([fetch(u + "/events", c), fetch(u + "/call/quit", {{ ...c, me
                 begun = time.monotonic()
                 window = app.start()
                 version = app.browser.version
-                window.wait("document.querySelector('.programs .phase')?.innerText === 'Not running'", "versions")
+                app.wait_phases(window, "Not running", "Running")
                 app.run_programs(window)
                 window.reload()
                 app.wait_phases(window, "Running", "Running")
@@ -783,11 +797,11 @@ def ask(address: str, method: str, path: str, headers: dict, body: str = "") -> 
         connection.close()
 
 
-def call(app: App, name: str) -> tuple[int, str]:
+def call(app: App, name: str, what: str = "{}") -> tuple[int, str]:
     """A call as the page makes it."""
     key = "ombre=" + app.browser.cookies()[-1]["value"]
     headers = {"Cookie": key, "Sec-Fetch-Site": "same-origin", "Origin": f"http://{app.address}", "Content-Type": "application/json"}
-    return ask(app.address, "POST", f"/call/{name}", headers, "{}")
+    return ask(app.address, "POST", f"/call/{name}", headers, what)
 
 
 def kept(folder: Path, texts: set[str]) -> list[str]:

@@ -1,8 +1,8 @@
-// Package rpc calls Ombre's programs over their JSON-RPC on 127.0.0.1, with the login (HTTP digest) that the wallet gave
-// them when it started them.
+// Package rpc calls Ombre's programs over HTTP on 127.0.0.1, with the login (HTTP digest) that the wallet gave them when
+// it started them.
 //
 // Their servers tie a login to its connection: a challenge holds for the connection that it came over, and there every
-// further request must carry the next number. So a Client keeps one connection of its own and sends one call at a time.
+// further request must carry the next number. So a Client keeps one connection of its own and sends one request at a time.
 package rpc
 
 import (
@@ -26,8 +26,10 @@ import (
 )
 
 const (
-	path  = "/json_rpc"
-	limit = 64 << 20 // bytes of an answer
+	// Path is where Ombre's programs, and nodes of others, take calls over JSON-RPC.
+	Path = "/json_rpc"
+
+	limit = 64 << 20 // bytes of an answer to a call
 	user  = "ombre"
 )
 
@@ -54,6 +56,56 @@ func (p *Problem) Error() string { return p.Message }
 
 // ErrLogin says that whoever listens does not take the login.
 var ErrLogin = errors.New("the program does not accept the wallet's login")
+
+// Sender sends a request to one server. If the answer has the status 200, take gets it to read. kind is the content type of
+// body.
+type Sender interface {
+	Send(ctx context.Context, path, kind string, body []byte, take func(*http.Response) error) error
+}
+
+// Call calls a method over JSON-RPC and reads its result into result, which may be nil. ctx says how long it may take, and
+// most how many bytes the answer may have.
+func Call(ctx context.Context, s Sender, most int64, method string, params, result any) error {
+	if params == nil {
+		params = struct{}{}
+	}
+	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "0", "method": method, "params": params})
+	if err != nil {
+		return err
+	}
+	var answer struct {
+		Result json.RawMessage `json:"result"`
+		Error  *Problem        `json:"error"`
+	}
+	err = s.Send(ctx, Path, "application/json", body, func(got *http.Response) error {
+		data, err := io.ReadAll(io.LimitReader(got.Body, most+1))
+		if err != nil {
+			return err
+		}
+		if int64(len(data)) > most {
+			return fmt.Errorf("%s: %w: it is too long", method, ErrAnswer)
+		}
+		if err := json.Unmarshal(data, &answer); err != nil {
+			return fmt.Errorf("%s: %w: %w", method, ErrAnswer, err)
+		}
+		return nil
+	})
+	switch {
+	case err != nil:
+		return err
+	case answer.Error != nil:
+		return answer.Error
+	case result == nil:
+		return nil
+	}
+	if err := json.Unmarshal(answer.Result, result); err != nil {
+		return fmt.Errorf("%s: %w: %w", method, ErrAnswer, err)
+	}
+	return nil
+}
+
+// ErrAnswer says that an answer is not one to a call over JSON-RPC.
+var ErrAnswer = errors.New("the answer cannot be read")
 
 // Client calls one program.
 type Client struct {
@@ -90,63 +142,53 @@ func (c *Client) drop() {
 
 // Call calls a method and reads its result into result, which may be nil. ctx says how long it may take.
 func (c *Client) Call(ctx context.Context, method string, params, result any) error {
-	if params == nil {
-		params = struct{}{}
-	}
-	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "0", "method": method, "params": params})
-	if err != nil {
-		return err
-	}
+	return Call(ctx, c, limit, method, params, result)
+}
+
+// Send sends a request (Sender).
+func (c *Client) Send(ctx context.Context, path, kind string, body []byte, take func(*http.Response) error) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	data, err := c.post(ctx, body)
+	err := c.post(ctx, path, kind, body, take)
 	if err != nil {
 		c.drop()
-		return err
 	}
-	var answer struct {
-		Result json.RawMessage `json:"result"`
-		Error  *Problem        `json:"error"`
-	}
-	if err := json.Unmarshal(data, &answer); err != nil {
-		return fmt.Errorf("%s: the answer cannot be read: %w", method, err)
-	}
-	if answer.Error != nil {
-		return answer.Error
-	}
-	if result == nil {
-		return nil
-	}
-	return json.Unmarshal(answer.Result, result)
+	return err
 }
 
 // post sends a request, and again with the login after a challenge. Nothing else makes it send a request twice: a payment
 // that got no answer may have been made.
-func (c *Client) post(ctx context.Context, body []byte) ([]byte, error) {
+func (c *Client) post(ctx context.Context, path, kind string, body []byte, take func(*http.Response) error) error {
 	if c.conn != nil && c.isClosed() {
 		c.drop()
 	}
 	if c.conn == nil {
 		if err := c.dial(ctx); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	conn := c.conn
 	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) }) // long ago: it ends at once
 	defer stop()
 	for {
-		status, challenges, data, err := c.exchange(body)
+		answer, err := c.exchange(path, kind, body)
+		if err == nil && answer.StatusCode == http.StatusOK {
+			err = take(answer)
+		}
+		if err == nil { // what is left of the answer stands before the next one
+			_, err = io.Copy(io.Discard, answer.Body)
+		}
 		switch {
 		case ctx.Err() != nil:
-			return nil, ctx.Err()
+			return ctx.Err()
 		case err != nil:
-			return nil, err
-		case status == http.StatusOK:
-			return data, nil
-		case status != http.StatusUnauthorized:
-			return nil, fmt.Errorf("the program answers with status %d", status)
-		case !c.challenged(challenges):
-			return nil, ErrLogin
+			return err
+		case answer.StatusCode == http.StatusOK:
+			return nil
+		case answer.StatusCode != http.StatusUnauthorized:
+			return fmt.Errorf("the program answers with status %d", answer.StatusCode)
+		case !c.challenged(answer.Header.Values("Www-Authenticate")):
+			return ErrLogin
 		}
 	}
 }
@@ -171,32 +213,36 @@ func (c *Client) dial(ctx context.Context) error {
 	return nil
 }
 
-func (c *Client) exchange(body []byte) (status int, challenges []string, data []byte, err error) {
+func (c *Client) exchange(path, kind string, body []byte) (*http.Response, error) {
 	r, err := http.NewRequest(http.MethodPost, "http://"+c.conn.RemoteAddr().String()+path, bytes.NewReader(body))
 	if err != nil {
-		return 0, nil, nil, err
+		return nil, err
 	}
-	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Content-Type", kind)
 	if c.nonce != "" {
 		c.counter++
-		r.Header.Set("Authorization", authorization(c.login.password, c.realm, c.nonce, c.counter, rand.Text()))
+		r.Header.Set("Authorization", authorization(c.login.password, path, c.realm, c.nonce, c.counter, rand.Text()))
 	}
 	if err := r.Write(c.conn); err != nil {
-		return 0, nil, nil, err
+		return nil, err
 	}
 	answer, err := http.ReadResponse(c.in, r)
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("the program gave no answer: %w", err)
+		return nil, fmt.Errorf("the program gave no answer: %w", err)
 	}
-	defer answer.Body.Close()
-	data, err = io.ReadAll(io.LimitReader(answer.Body, limit+1))
-	if err == nil && len(data) > limit {
-		err = errors.New("the answer is too long")
-	}
-	return answer.StatusCode, answer.Header.Values("Www-Authenticate"), data, err
+	return answer, nil
 }
 
 var parts = regexp.MustCompile(`(\w+)="?([^",]*)"?`)
+
+// read takes the parts of a digest header, such as nonce="abc", qop=auth.
+func read(header string) map[string]string {
+	found := map[string]string{}
+	for _, part := range parts.FindAllStringSubmatch(header, -1) {
+		found[part[1]] = part[2]
+	}
+	return found
+}
 
 // challenged takes what the login is computed with from the server's answer. It returns false if there is nothing to
 // take, or if the server refuses the very first answer to its own challenge: then the login is wrong.
@@ -205,11 +251,7 @@ func (c *Client) challenged(lines []string) bool {
 		return false
 	}
 	for _, line := range lines {
-		found := map[string]string{}
-		for _, part := range parts.FindAllStringSubmatch(line, -1) {
-			found[part[1]] = part[2]
-		}
-		if found["algorithm"] == "MD5" && found["qop"] == "auth" && found["nonce"] != "" {
+		if found := read(line); found["algorithm"] == "MD5" && found["qop"] == "auth" && found["nonce"] != "" {
 			c.realm, c.nonce, c.counter = found["realm"], found["nonce"], 0
 			return true
 		}
@@ -217,15 +259,19 @@ func (c *Client) challenged(lines []string) bool {
 	return false
 }
 
-// authorization computes the answer to a digest challenge (RFC 2617, algorithm MD5, qop "auth").
-func authorization(password, realm, nonce string, counter int, own string) string {
+// authorization computes the answer to a digest challenge.
+func authorization(password, path, realm, nonce string, counter int, own string) string {
+	number := fmt.Sprintf("%08x", counter)
+	return fmt.Sprintf(`Digest username="%s", realm="%s", nonce="%s", uri="%s", algorithm=MD5, qop=auth, nc=%s, `+
+		`cnonce="%s", response="%s"`, user, realm, nonce, path, number, own, proof(password, path, realm, nonce, number, own))
+}
+
+// proof shows that somebody knows the password (RFC 2617, algorithm MD5, qop "auth").
+func proof(password, path, realm, nonce, number, own string) string {
 	hash := func(text string) string {
 		sum := md5.Sum([]byte(text))
 		return hex.EncodeToString(sum[:])
 	}
-	number := fmt.Sprintf("%08x", counter)
-	response := hash(hash(user+":"+realm+":"+password) + ":" + nonce + ":" + number + ":" + own + ":auth:" +
+	return hash(hash(user+":"+realm+":"+password) + ":" + nonce + ":" + number + ":" + own + ":auth:" +
 		hash(http.MethodPost+":"+path))
-	return fmt.Sprintf(`Digest username="%s", realm="%s", nonce="%s", uri="%s", algorithm=MD5, qop=auth, nc=%s, `+
-		`cnonce="%s", response="%s"`, user, realm, nonce, path, number, own, response)
 }

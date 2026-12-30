@@ -64,6 +64,64 @@ func TestWrite(t *testing.T) {
 	}
 }
 
+func TestReplace(t *testing.T) {
+	folder := t.TempDir()
+	path := filepath.Join(folder, "file")
+	for _, text := range []string{"first", "second"} {
+		if err := Replace(path, []byte(text)); err != nil {
+			t.Fatal(err)
+		}
+		data, _ := os.ReadFile(path)
+		info, _ := os.Stat(path)
+		if string(data) != text || runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+			t.Errorf("%q, %v", data, info.Mode())
+		}
+	}
+	if left, _ := os.ReadDir(folder); len(left) != 1 {
+		t.Errorf("something is left beside the file: %v", left)
+	}
+	if err := errors.Join(os.Mkdir(path+".new", 0o700), os.WriteFile(filepath.Join(path+".new", "x"), nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	if err := Replace(path, []byte("third")); err == nil {
+		t.Error("a file that cannot be written counts as written")
+	}
+	if data, _ := os.ReadFile(path); string(data) != "second" {
+		t.Errorf("then the one before is gone: %q", data)
+	}
+}
+
+func TestUsable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a", "b")
+	for range 2 { // made, then found
+		if err := Usable(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if left, _ := os.ReadDir(path); len(left) != 0 {
+		t.Errorf("the try is left there: %v", left)
+	}
+	file := filepath.Join(path, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if Usable(file) == nil || Usable(filepath.Join(file, "in it")) == nil {
+		t.Error("a file passes for a folder")
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	defer os.Chmod(path, 0o700) // or it could not be removed
+	for mode, good := range map[os.FileMode]bool{0o755: true, 0o775: true, 0o777: false, 0o1777: false, 0o500: os.Getuid() == 0} {
+		if err := os.Chmod(path, mode.Perm()|mode&0o1000<<11); err != nil {
+			t.Fatal(err)
+		}
+		if err := Usable(path); (err == nil) != good {
+			t.Errorf("a folder with the mode %o: %v", mode, err)
+		}
+	}
+}
+
 func TestTake(t *testing.T) {
 	folder := t.TempDir()
 	first, err := Take(folder)

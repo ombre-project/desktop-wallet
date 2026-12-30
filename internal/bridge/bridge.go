@@ -11,6 +11,7 @@
 package bridge
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/json"
@@ -87,7 +88,12 @@ func New(page fs.FS, host Host, logger *log.Logger) (*Bridge, error) {
 		host: host, log: logger, address: l.Addr().String(), files: files, knocking: secret(),
 		state: []byte("null"), changed: make(chan struct{}),
 	}
-	b.listener = &ownListener{Listener: l, log: logger}
+	strangers := 0
+	b.listener = account.Only(l, func() {
+		if strangers++; strangers <= mostToTell {
+			logger.Printf("refused a connection from another account")
+		}
+	})
 	b.server = &http.Server{
 		Handler:           http.HandlerFunc(b.answer),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -104,8 +110,15 @@ func secret() string { return rand.Text() + rand.Text()[:6] }
 // Serve answers until Close.
 func (b *Bridge) Serve() { _ = b.server.Serve(b.listener) }
 
-// Close ends all connections.
-func (b *Bridge) Close() { _ = b.server.Close() }
+// Close ends all connections, as soon as what was asked for is answered.
+func (b *Bridge) Close() {
+	b.End()
+	ctx, enough := context.WithTimeout(context.Background(), time.Second)
+	defer enough()
+	if b.server.Shutdown(ctx) != nil {
+		_ = b.server.Close()
+	}
+}
 
 // Address is where the bridge listens, such as 127.0.0.1:40000.
 func (b *Bridge) Address() string { return b.address }
@@ -174,29 +187,6 @@ func (b *Bridge) change(do func()) {
 }
 
 // ------------------------------------------------------------------------------------------------ who may ask
-
-// ownListener passes on connections from the wallet's own account only.
-type ownListener struct {
-	net.Listener
-	log     *log.Logger
-	refused int
-}
-
-func (l *ownListener) Accept() (net.Conn, error) {
-	for {
-		c, err := l.Listener.Accept()
-		if err != nil {
-			return nil, err
-		}
-		if account.Peer(c) != account.Foreign {
-			return c, nil
-		}
-		_ = c.Close()
-		if l.refused++; l.refused <= mostToTell {
-			l.log.Printf("refused a connection from another account")
-		}
-	}
-}
 
 func same(a, b string) bool { return b != "" && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
 

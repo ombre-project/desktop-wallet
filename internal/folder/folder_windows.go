@@ -9,10 +9,18 @@ import (
 // A person's own folders on Windows are closed to other accounts already, and what is made in them is too.
 func mine(os.FileInfo) bool   { return true }
 func closed(os.FileInfo) bool { return true }
+func open(os.FileInfo) bool   { return false }
+
+const isOpen = syscall.Errno(32) // ERROR_SHARING_VIOLATION
+
+// busy says whether a file cannot be renamed because a program has it open, or the one that it is to replace. Virus scanners
+// do that with files that are new.
+func busy(err error) bool {
+	return errors.Is(err, isOpen) || errors.Is(err, syscall.ERROR_ACCESS_DENIED)
+}
 
 // take opens a file so that nobody else can open it.
 func take(path string) (*os.File, error) {
-	const isOpen = syscall.Errno(32) // ERROR_SHARING_VIOLATION
 	name, err := syscall.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err
